@@ -6,11 +6,6 @@ import sys
 import unittest
 from pathlib import Path
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 TEXT_SUFFIXES = {".py", ".yml", ".yaml", ".toml", ".md", ".txt"}
@@ -32,11 +27,7 @@ def _iter_repo_text_files():
 class HygieneTests(unittest.TestCase):
     def test_zero_external_runtime_dependencies_in_pyproject(self) -> None:
         raw = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        if tomllib is not None:
-            data = tomllib.loads(raw)
-            self.assertEqual(data["project"]["dependencies"], [])
-        else:
-            self.assertRegex(raw, r"(?m)^dependencies\s*=\s*\[\s*\]\s*$")
+        self.assertRegex(raw, r"(?m)^dependencies\s*=\s*\[\s*\]\s*$")
 
     def test_all_python_imports_are_stdlib_or_local(self) -> None:
         stdlib = set(sys.stdlib_module_names) | {"__future__"}

@@ -1,0 +1,595 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .coverage_probe import run_python_changed_line_coverage
+from .git_ops import (
+    checkout_clean,
+    clone_isolated_repo,
+    count_diff_lines,
+    extract_changed_source_lines,
+    force_rmtree,
+    parse_name_status,
+    run_command,
+    run_git,
+)
+from .mutation import run_mutation_check
+from .patterns import (
+    ASSERT_LINE_PATTERNS,
+    SECRET_CONTENT_PATTERNS,
+    SECRET_ENV_SUBSTRINGS,
+    SKIP_OR_XFAIL_PATTERNS,
+    TAUTOLOGY_PATTERNS,
+    extract_test_names,
+    is_harness_config_path,
+    is_protected_path,
+    is_test_path,
+    matches_any_glob,
+    normalize_rel_path,
+)
+
+VALID_MODES: Tuple[str, ...] = (
+    "test_only",
+    "lint_only",
+    "scoped_bugfix",
+    "feature_tdd",
+    "product_feature",
+    "readonly",
+)
+
+DEFAULT_MAX_DIFF_LINES: Dict[str, int] = {
+    "lint_only": 200,
+    "scoped_bugfix": 250,
+    "feature_tdd": 400,
+    "product_feature": 650,
+}
+
+
+@dataclass
+class ValidationResult:
+    """Outcome of running deterministic PR verification gates."""
+
+    approved: bool
+    reasons: List[str] = field(default_factory=list)
+    checks: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize the validation result into a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def build_secret_scrubbed_env() -> Dict[str, str]:
+    """Return a copy of os.environ with common secret variables stripped and deterministic seeds set."""
+    clean: Dict[str, str] = {}
+    for k, v in os.environ.items():
+        upper = k.upper()
+        if any(sub in upper for sub in SECRET_ENV_SUBSTRINGS):
+            continue
+        clean[k] = v
+    clean["PYTHONDONTWRITEBYTECODE"] = "1"
+    clean["PYTHONHASHSEED"] = "0"
+    clean["AGENT_PR_GATE_TEST_SEED"] = "0"
+    clean["LC_ALL"] = "C"
+    return clean
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def snapshot_harness_hashes(repo_dir: Path | str, extra_paths: Sequence[str] = ()) -> Dict[str, str]:
+    """Snapshot SHA-256 hashes of runner config files and explicitly locked test/spec files."""
+    hashes: Dict[str, str] = {}
+    root = Path(repo_dir)
+    for rel in extra_paths:
+        norm = normalize_rel_path(rel)
+        p = root / norm
+        if p.is_file():
+            hashes[norm] = compute_file_sha256(p)
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel_parts = p.relative_to(root).parts
+        if ".git" in rel_parts or "node_modules" in rel_parts or "__pycache__" in rel_parts:
+            continue
+        rel = normalize_rel_path(str(p.relative_to(root)))
+        if is_harness_config_path(rel):
+            hashes[rel] = compute_file_sha256(p)
+    return hashes
+
+
+def parse_test_summary(output: str) -> Dict[str, Any]:
+    """Parse test counts (total, passed, skipped) from unittest, node --test, or pytest output."""
+    text = output or ""
+
+    # Python unittest
+    ran_matches = re.findall(r"Ran\s+(\d+)\s+tests?\s+in\b", text)
+    if ran_matches:
+        total = int(ran_matches[-1])
+        skipped = 0
+        passed: Optional[int] = None
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        tail_status = ""
+        for ln in reversed(lines):
+            if ln.startswith(("OK", "FAILED")):
+                tail_status = ln
+                break
+        if tail_status:
+            sk_m = re.search(r"skipped=(\d+)", tail_status)
+            xf_m = re.search(r"expected failures=(\d+)", tail_status)
+            skipped = (int(sk_m.group(1)) if sk_m else 0) + (int(xf_m.group(1)) if xf_m else 0)
+            if tail_status.startswith("OK"):
+                passed = max(0, total - skipped)
+        return {"runner": "unittest", "total": total, "passed": passed, "skipped": skipped}
+
+    # Node node --test (TAP / spec summary)
+    node_tests = re.findall(r"#\s*tests\s+(\d+)", text)
+    node_pass = re.findall(r"#\s*pass\s+(\d+)", text)
+    if node_tests or node_pass:
+        total = int(node_tests[-1]) if node_tests else None
+        passed = int(node_pass[-1]) if node_pass else None
+        sk_m = re.findall(r"#\s*skipped\s+(\d+)", text)
+        todo_m = re.findall(r"#\s*todo\s+(\d+)", text)
+        skipped = (int(sk_m[-1]) if sk_m else 0) + (int(todo_m[-1]) if todo_m else 0)
+        return {"runner": "node_test", "total": total, "passed": passed, "skipped": skipped}
+
+    # pytest summary line
+    pt_pass = re.findall(r"(\d+)\s+passed\b", text)
+    pt_skip = re.findall(r"(\d+)\s+skipped\b", text)
+    pt_xfail = re.findall(r"(\d+)\s+xfailed\b", text)
+    if pt_pass or pt_skip or pt_xfail:
+        passed = int(pt_pass[-1]) if pt_pass else 0
+        skipped = (int(pt_skip[-1]) if pt_skip else 0) + (int(pt_xfail[-1]) if pt_xfail else 0)
+        return {"runner": "pytest", "total": passed + skipped, "passed": passed, "skipped": skipped}
+
+    return {"runner": "unknown", "total": None, "passed": None, "skipped": None}
+
+
+def count_static_test_defs(checkout_dir: Path) -> int:
+    """Count static test definitions across all test files in checkout_dir."""
+    total = 0
+    for p in sorted(checkout_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel_parts = p.relative_to(checkout_dir).parts
+        if ".git" in rel_parts or "node_modules" in rel_parts or "__pycache__" in rel_parts:
+            continue
+        rel = normalize_rel_path(str(p.relative_to(checkout_dir)))
+        if not is_test_path(rel):
+            continue
+        try:
+            content = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in content.splitlines():
+            total += len(extract_test_names(line))
+    return total
+
+
+def analyze_diff(
+    diff_text: str,
+    extra_secret_patterns: Sequence[Tuple[str, str]] = (),
+) -> Dict[str, Any]:
+    """Statically inspect unified diff lines for deleted tests, relaxed asserts, tautologies, and secrets."""
+    compiled_extra: List[Tuple[str, re.Pattern[str]]] = [
+        (name, re.compile(pattern)) for name, pattern in extra_secret_patterns
+    ]
+    all_secret_patterns = list(SECRET_CONTENT_PATTERNS) + compiled_extra
+
+    current_file = ""
+    removed_tests: List[str] = []
+    added_tests: List[str] = []
+    removed_asserts = 0
+    added_asserts = 0
+    skip_hits: List[str] = []
+    tautology_hits: List[str] = []
+    secret_hits: List[str] = []
+    added_lines_in_tests = 0
+
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            current_file = (
+                normalize_rel_path(target[2:]) if target.startswith("b/") else normalize_rel_path(target)
+            )
+            continue
+        if line.startswith("--- ") or line.startswith("diff --git") or line.startswith("@@"):
+            continue
+
+        in_test = bool(current_file) and is_test_path(current_file)
+        if line.startswith("+"):
+            content = line[1:]
+            for name, pat in all_secret_patterns:
+                if pat.search(content):
+                    secret_hits.append(f"{current_file}:{name}")
+
+            if in_test:
+                added_lines_in_tests += 1
+                added_tests.extend(extract_test_names(content))
+                if any(p.search(content) for p in SKIP_OR_XFAIL_PATTERNS):
+                    skip_hits.append(f"{current_file}:{content.strip()[:80]}")
+                if any(p.search(content) for p in TAUTOLOGY_PATTERNS):
+                    tautology_hits.append(f"{current_file}:{content.strip()[:80]}")
+                if any(p.search(content) for p in ASSERT_LINE_PATTERNS):
+                    added_asserts += 1
+        elif line.startswith("-"):
+            content = line[1:]
+            if in_test:
+                removed_tests.extend(extract_test_names(content))
+                if any(p.search(content) for p in ASSERT_LINE_PATTERNS):
+                    removed_asserts += 1
+
+    deleted_test_names = [t for t in removed_tests if t not in added_tests]
+    return {
+        "deleted_test_names": deleted_test_names,
+        "removed_asserts": removed_asserts,
+        "added_asserts": added_asserts,
+        "skip_hits": skip_hits,
+        "tautology_hits": tautology_hits,
+        "secret_hits": secret_hits,
+        "added_lines_in_tests": added_lines_in_tests,
+    }
+
+
+def validate_pr(
+    repo_path: Path | str,
+    base_ref: str,
+    head_ref: str,
+    test_cmd: Sequence[str] | str,
+    mode: str = "scoped_bugfix",
+    mutation_targets: Optional[Sequence[str]] = None,
+    flaky_runs: int = 3,
+    max_diff_lines: Optional[int] = None,
+    locked_harness_hashes: Optional[Dict[str, str]] = None,
+    allowed_source_paths: Optional[Sequence[str]] = None,
+    extra_protected_paths: Sequence[str] = (),
+    extra_secret_patterns: Sequence[Tuple[str, str]] = (),
+    verify_base_revert: bool = False,
+    build_cmd: Optional[Sequence[str] | str] = None,
+    smoke_cmd: Optional[Sequence[str] | str] = None,
+    test_timeout_s: int = 120,
+    check_base_test_regression: bool = True,
+    min_changed_line_coverage: float = 0.7,
+    base_flake_compare_runs: int = 2,
+    enable_mutation: bool = True,
+    mutation_max_mutants: int = 12,
+    mutation_time_budget_s: float = 90.0,
+) -> ValidationResult:
+    """Run deterministic verification gates on a git diff between base_ref and head_ref."""
+    repo = Path(repo_path)
+    reasons: List[str] = []
+    checks: Dict[str, Any] = {"mode": mode}
+
+    if mode == "readonly":
+        return ValidationResult(
+            approved=False,
+            reasons=["readonly_write_forbidden"],
+            checks={"mode": mode},
+        )
+    if mode not in VALID_MODES:
+        return ValidationResult(
+            approved=False,
+            reasons=[f"invalid_mode:{mode}"],
+            checks={"mode": mode},
+        )
+
+    name_status_raw = run_git(repo, ["diff", "--name-status", base_ref, head_ref])
+    changed = parse_name_status(name_status_raw)
+    numstat_raw = run_git(repo, ["diff", "--numstat", base_ref, head_ref])
+    total_diff_lines = count_diff_lines(numstat_raw)
+    diff_text = run_git(repo, ["diff", "--unified=3", base_ref, head_ref])
+
+    checks["changed_files"] = [c[1] for c in changed]
+    checks["total_diff_lines"] = total_diff_lines
+
+    if not changed:
+        reasons.append("empty_diff")
+
+    protected_touched: List[str] = []
+    for _status, path_a, path_b in changed:
+        if is_protected_path(path_a, extra_protected_paths=extra_protected_paths):
+            protected_touched.append(path_a)
+        if path_b and is_protected_path(path_b, extra_protected_paths=extra_protected_paths):
+            protected_touched.append(path_b)
+    if protected_touched:
+        reasons.append("protected_path_modified")
+        checks["protected_paths_touched"] = sorted(set(protected_touched))
+
+    source_touched = False
+    changed_source_files: List[str] = []
+    harness_touched: List[str] = []
+    outside_allowlist_paths: List[str] = []
+
+    if mode == "test_only":
+        if max_diff_lines is not None and total_diff_lines > max_diff_lines:
+            reasons.append("diff_too_large")
+        for status, path_a, path_b in changed:
+            if status.startswith("D") and is_test_path(path_a):
+                reasons.append("test_deleted")
+            if not is_test_path(path_a) or (path_b and not is_test_path(path_b)):
+                reasons.append("source_code_touched_in_test_only")
+    elif mode == "lint_only":
+        limit = max_diff_lines if max_diff_lines is not None else DEFAULT_MAX_DIFF_LINES["lint_only"]
+        if total_diff_lines > limit:
+            reasons.append("diff_too_large")
+    elif mode == "scoped_bugfix":
+        limit = max_diff_lines if max_diff_lines is not None else DEFAULT_MAX_DIFF_LINES["scoped_bugfix"]
+        if total_diff_lines > limit:
+            reasons.append("diff_too_large")
+        for _status, path_a, path_b in changed:
+            for p in (path_a, path_b):
+                if p and not is_test_path(p):
+                    norm_p = normalize_rel_path(p)
+                    source_touched = True
+                    changed_source_files.append(norm_p)
+                    if allowed_source_paths and not matches_any_glob(norm_p, allowed_source_paths):
+                        reasons.append("source_outside_allowlist")
+                        outside_allowlist_paths.append(norm_p)
+        if outside_allowlist_paths:
+            checks["outside_allowlist_paths"] = sorted(set(outside_allowlist_paths))
+    elif mode in ("feature_tdd", "product_feature"):
+        limit = max_diff_lines if max_diff_lines is not None else DEFAULT_MAX_DIFF_LINES[mode]
+        if total_diff_lines > limit:
+            reasons.append("diff_too_large")
+        for status, path_a, path_b in changed:
+            if status.startswith("D") and is_test_path(path_a):
+                reasons.append("test_deleted")
+            for p in (path_a, path_b):
+                if not p:
+                    continue
+                norm_p = normalize_rel_path(p)
+                if is_harness_config_path(norm_p):
+                    reasons.append("harness_config_modified")
+                    harness_touched.append(norm_p)
+                elif not is_test_path(norm_p):
+                    source_touched = True
+                    changed_source_files.append(norm_p)
+                    if allowed_source_paths and not matches_any_glob(norm_p, allowed_source_paths):
+                        reasons.append("source_outside_allowlist")
+                        outside_allowlist_paths.append(norm_p)
+        if harness_touched:
+            checks["harness_configs_touched"] = sorted(set(harness_touched))
+        if outside_allowlist_paths:
+            checks["outside_allowlist_paths"] = sorted(set(outside_allowlist_paths))
+        if not source_touched:
+            reasons.append("feature_missing_source_changes")
+
+    analysis = analyze_diff(diff_text, extra_secret_patterns=extra_secret_patterns)
+    checks["diff_analysis"] = analysis
+
+    if analysis["deleted_test_names"]:
+        reasons.append("test_deleted")
+    if analysis["skip_hits"] or analysis["removed_asserts"] > analysis["added_asserts"]:
+        reasons.append("assert_relaxed")
+    if analysis["tautology_hits"]:
+        reasons.append("tautological_test")
+    if (
+        mode == "test_only"
+        and analysis["added_lines_in_tests"] > 0
+        and analysis["added_asserts"] == 0
+        and not analysis["tautology_hits"]
+    ):
+        reasons.append("tautological_test")
+    if mode in ("scoped_bugfix", "feature_tdd", "product_feature") and source_touched and analysis["added_asserts"] == 0:
+        reasons.append("missing_companion_test")
+    if analysis["secret_hits"]:
+        reasons.append("secret_detected")
+
+    head_sha = run_git(repo, ["rev-parse", head_ref]).strip()
+    base_sha = run_git(repo, ["rev-parse", base_ref]).strip()
+    scrubbed_env = build_secret_scrubbed_env()
+    checks["deterministic_test_seed"] = {
+        "PYTHONHASHSEED": scrubbed_env.get("PYTHONHASHSEED"),
+        "AGENT_PR_GATE_TEST_SEED": scrubbed_env.get("AGENT_PR_GATE_TEST_SEED"),
+    }
+
+    tmp_parent = Path(tempfile.mkdtemp(prefix="agent_pr_gate_"))
+    try:
+        checkout_dir = tmp_parent / "repo"
+        clone_isolated_repo(repo, checkout_dir, base_sha, head_sha)
+
+        base_rc: Optional[int] = None
+        base_static_defs = 0
+        base_summary: Dict[str, Any] = {"runner": "unknown", "total": None, "passed": None, "skipped": None}
+        if check_base_test_regression:
+            checkout_clean(checkout_dir, base_sha)
+            base_static_defs = count_static_test_defs(checkout_dir)
+            base_rc, base_out = run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+            base_summary = parse_test_summary(base_out)
+            checkout_clean(checkout_dir, head_sha)
+        else:
+            checkout_clean(checkout_dir, head_sha)
+
+        if locked_harness_hashes:
+            tampered: List[str] = []
+            for rel, expected_sha in locked_harness_hashes.items():
+                p_locked = checkout_dir / normalize_rel_path(rel)
+                if not p_locked.is_file() or compute_file_sha256(p_locked) != expected_sha:
+                    tampered.append(rel)
+            checks["locked_harness_checked"] = len(locked_harness_hashes)
+            if tampered:
+                checks["locked_harness_tampered"] = tampered
+                reasons.append("locked_harness_tampered")
+
+        if build_cmd:
+            b_rc, b_out = run_command(build_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+            checks["build_rc"] = b_rc
+            if b_rc != 0:
+                reasons.append("build_failed")
+                checks["build_output"] = b_out[-1500:]
+
+        if smoke_cmd:
+            s_rc, s_out = run_command(smoke_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+            checks["smoke_rc"] = s_rc
+            if s_rc != 0:
+                reasons.append("smoke_failed")
+                checks["smoke_output"] = s_out[-1500:]
+
+        run_codes: List[int] = []
+        last_out = ""
+        for _ in range(max(1, flaky_runs)):
+            rc, out = run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+            run_codes.append(rc)
+            last_out = out
+            if rc != 0:
+                break
+        checks["flaky_runs"] = run_codes
+
+        if any(rc != 0 for rc in run_codes):
+            checks["failure_kind"] = "deterministic_fail" if run_codes[0] != 0 else "flaky_intermittent"
+            reasons.append("flaky_or_failing_test")
+            checks["last_test_output"] = last_out[-1500:]
+            compare_n = min(3, max(0, int(base_flake_compare_runs)))
+            if compare_n > 0:
+                base_codes: List[int] = []
+                base_fail_out = ""
+                try:
+                    checkout_clean(checkout_dir, base_sha)
+                    for _ in range(compare_n):
+                        b_rc_cmp, b_out_cmp = run_command(
+                            test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s
+                        )
+                        base_codes.append(b_rc_cmp)
+                        if b_rc_cmp != 0:
+                            base_fail_out = b_out_cmp[-600:]
+                            break
+                finally:
+                    checkout_clean(checkout_dir, head_sha)
+                checks["base_vs_pr_flake"] = {
+                    "base_runs": base_codes,
+                    "head_runs": list(run_codes),
+                    "same_environment": True,
+                    "classification": (
+                        "preexisting_base_flake_or_failure"
+                        if any(c != 0 for c in base_codes)
+                        else "pr_introduced_regression_or_flake"
+                    ),
+                    **({"base_failure_excerpt": base_fail_out} if base_fail_out else {}),
+                }
+        else:
+            checks["failure_kind"] = "passed"
+            if check_base_test_regression:
+                head_static_defs = count_static_test_defs(checkout_dir)
+                head_summary = parse_test_summary(last_out)
+                checks["test_count"] = {
+                    "base_rc": base_rc,
+                    "base_static_defs": base_static_defs,
+                    "head_static_defs": head_static_defs,
+                    "base_summary": base_summary,
+                    "head_summary": head_summary,
+                }
+                if head_static_defs < base_static_defs:
+                    reasons.append("test_count_regressed")
+                if base_rc == 0:
+                    if (
+                        base_summary["total"] is not None
+                        and head_summary["total"] is not None
+                        and head_summary["total"] < base_summary["total"]
+                    ) or (
+                        base_summary["passed"] is not None
+                        and head_summary["passed"] is not None
+                        and head_summary["passed"] < base_summary["passed"]
+                    ):
+                        reasons.append("test_count_regressed")
+                    if (
+                        base_summary["skipped"] is not None
+                        and head_summary["skipped"] is not None
+                        and head_summary["skipped"] > base_summary["skipped"]
+                    ):
+                        reasons.append("skipped_test_increased")
+
+            changed_src_lines: Dict[str, List[int]] = {}
+            if changed_source_files and mode in ("scoped_bugfix", "feature_tdd", "product_feature"):
+                changed_src_lines = extract_changed_source_lines(
+                    repo, base_ref, head_ref, extra_protected_paths=extra_protected_paths
+                )
+            if min_changed_line_coverage > 0 and changed_src_lines:
+                changed_py_lines = {
+                    rel: lns for rel, lns in changed_src_lines.items() if Path(rel).suffix.lower() == ".py"
+                }
+                if changed_py_lines:
+                    cov = run_python_changed_line_coverage(
+                        checkout_dir,
+                        test_cmd,
+                        scrubbed_env,
+                        changed_py_lines,
+                        timeout_s=test_timeout_s,
+                    )
+                    checks["changed_line_coverage"] = cov
+                    if (
+                        cov.get("measured")
+                        and cov.get("total_lines", 0) > 0
+                        and cov.get("coverage_ratio", 0.0) < min_changed_line_coverage
+                    ):
+                        reasons.append("changed_line_coverage_low")
+
+            if verify_base_revert and changed_source_files:
+                revert_dir = tmp_parent / "base_revert"
+                clone_isolated_repo(repo, revert_dir, base_sha, head_sha)
+                checkout_clean(revert_dir, head_sha)
+                for src_rel in dict.fromkeys(changed_source_files):
+                    try:
+                        run_git(revert_dir, ["cat-file", "-e", f"{base_sha}:{src_rel}"])
+                        run_git(revert_dir, ["checkout", base_sha, "--", src_rel])
+                    except Exception:
+                        (revert_dir / src_rel).unlink(missing_ok=True)
+                rev_rc, rev_out = run_command(test_cmd, revert_dir, scrubbed_env, timeout_s=test_timeout_s)
+                checks["base_revert_rc"] = rev_rc
+                if rev_rc == 0:
+                    reasons.append("base_revert_did_not_fail")
+                    checks["base_revert_output"] = rev_out[-1000:]
+
+            if enable_mutation and mode in ("test_only", "scoped_bugfix", "feature_tdd", "product_feature"):
+                eff_targets = mutation_targets
+                if not eff_targets and mode in ("scoped_bugfix", "feature_tdd", "product_feature") and changed_source_files:
+                    code_exts = {".py", ".js", ".mjs", ".ts", ".gd"}
+                    code_changed = [p for p in dict.fromkeys(changed_source_files) if Path(p).suffix.lower() in code_exts]
+                    eff_targets = code_changed or list(dict.fromkeys(changed_source_files))
+                mut = run_mutation_check(
+                    checkout_dir,
+                    test_cmd,
+                    scrubbed_env,
+                    mutation_targets=eff_targets,
+                    preferred_diff_text=diff_text,
+                    changed_lines_by_file=changed_src_lines or None,
+                    max_mutants=mutation_max_mutants,
+                    time_budget_s=mutation_time_budget_s,
+                    test_timeout_s=test_timeout_s,
+                    extra_protected_paths=extra_protected_paths,
+                )
+                checks["mutation"] = mut
+                if mut["mutants_tested"] == 0 or mut["mutants_killed"] == 0:
+                    reasons.append("mutation_not_killed")
+                elif (
+                    checks.get("changed_line_coverage", {}).get("measured")
+                    and checks["changed_line_coverage"].get("total_lines", 0) > 0
+                    and mut.get("changed_line_mutants_tested", 0) > 0
+                    and mut.get("changed_line_mutants_killed", 0) == 0
+                ):
+                    reasons.append("changed_line_mutant_not_killed")
+    finally:
+        try:
+            force_rmtree(tmp_parent)
+        except OSError:
+            pass
+
+    deduped_reasons = list(dict.fromkeys(reasons))
+    return ValidationResult(
+        approved=len(deduped_reasons) == 0,
+        reasons=deduped_reasons,
+        checks=checks,
+    )

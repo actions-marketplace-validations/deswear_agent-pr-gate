@@ -1,0 +1,209 @@
+name: "Agent PR Gate"
+description: "Deterministic verification gates (locked harness hashes, base-revert proof, changed-line coverage, mutation, flake diff, secret guards) for AI-authored PRs."
+author: "agent-pr-gate contributors"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  repo-path:
+    description: "Path to the git repository to validate"
+    required: false
+    default: "."
+  base-ref:
+    description: "Base git ref or commit SHA"
+    required: true
+  head-ref:
+    description: "Head git ref or commit SHA"
+    required: false
+    default: "HEAD"
+  mode:
+    description: "Validation mode: test_only, lint_only, scoped_bugfix, feature_tdd, product_feature, readonly"
+    required: false
+    default: "scoped_bugfix"
+  test-cmd:
+    description: "Test command executed in the isolated checkout"
+    required: true
+  build-cmd:
+    description: "Optional build command executed before tests"
+    required: false
+    default: ""
+  smoke-cmd:
+    description: "Optional smoke command executed before tests"
+    required: false
+    default: ""
+  flaky-runs:
+    description: "Consecutive passing test runs required"
+    required: false
+    default: "3"
+  base-flake-compare-runs:
+    description: "Base-ref test runs in the same environment when PR tests fail"
+    required: false
+    default: "2"
+  min-changed-line-coverage:
+    description: "Minimum Python changed-line coverage ratio (0.0 to 1.0)"
+    required: false
+    default: "0.7"
+  verify-base-revert:
+    description: "Verify tests fail when changed source files are reverted to base"
+    required: false
+    default: "false"
+  check-base-test-regression:
+    description: "Check that test counts do not regress and skips do not increase vs base"
+    required: false
+    default: "true"
+  enable-mutation:
+    description: "Run bounded mutation testing"
+    required: false
+    default: "true"
+  mutation-targets:
+    description: "Optional comma or newline separated list of mutation target files"
+    required: false
+    default: ""
+  locked-hashes-file:
+    description: "Optional path to JSON file mapping locked files to expected SHA-256 digests"
+    required: false
+    default: ""
+  allowed-source-paths:
+    description: "Optional comma or newline separated list of allowed source path globs"
+    required: false
+    default: ""
+  extra-protected-paths:
+    description: "Optional comma or newline separated list of additional protected path globs"
+    required: false
+    default: ""
+  max-diff-lines:
+    description: "Optional override for maximum diff line budget"
+    required: false
+    default: ""
+  test-timeout-s:
+    description: "Timeout in seconds per command invocation"
+    required: false
+    default: "120"
+  report-path:
+    description: "Output path for the JSON validation report"
+    required: false
+    default: "agent-pr-gate-report.json"
+  write-step-summary:
+    description: "Write Markdown summary to GITHUB_STEP_SUMMARY"
+    required: false
+    default: "true"
+
+outputs:
+  approved:
+    description: "Whether the PR passed all gates ('true' or 'false')"
+    value: ${{ steps.gate.outputs.approved }}
+  reasons:
+    description: "Comma-separated rejection reason codes (empty when approved)"
+    value: ${{ steps.gate.outputs.reasons }}
+  report-path:
+    description: "Path to the JSON validation report file"
+    value: ${{ steps.gate.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run agent-pr-gate
+      id: gate
+      shell: python
+      env:
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_TEST_CMD: ${{ inputs.test-cmd }}
+        INPUT_BUILD_CMD: ${{ inputs.build-cmd }}
+        INPUT_SMOKE_CMD: ${{ inputs.smoke-cmd }}
+        INPUT_FLAKY_RUNS: ${{ inputs.flaky-runs }}
+        INPUT_BASE_FLAKE_COMPARE_RUNS: ${{ inputs.base-flake-compare-runs }}
+        INPUT_MIN_CHANGED_LINE_COVERAGE: ${{ inputs.min-changed-line-coverage }}
+        INPUT_VERIFY_BASE_REVERT: ${{ inputs.verify-base-revert }}
+        INPUT_CHECK_BASE_TEST_REGRESSION: ${{ inputs.check-base-test-regression }}
+        INPUT_ENABLE_MUTATION: ${{ inputs.enable-mutation }}
+        INPUT_MUTATION_TARGETS: ${{ inputs.mutation-targets }}
+        INPUT_LOCKED_HASHES_FILE: ${{ inputs.locked-hashes-file }}
+        INPUT_ALLOWED_SOURCE_PATHS: ${{ inputs.allowed-source-paths }}
+        INPUT_EXTRA_PROTECTED_PATHS: ${{ inputs.extra-protected-paths }}
+        INPUT_MAX_DIFF_LINES: ${{ inputs.max-diff-lines }}
+        INPUT_TEST_TIMEOUT_S: ${{ inputs.test-timeout-s }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
+      run: |
+        import json
+        import os
+        import sys
+        from pathlib import Path
+
+        action_root = Path(os.environ["GITHUB_ACTION_PATH"])
+        sys.path.insert(0, str(action_root / "src"))
+
+        from agent_pr_gate.cli import render_markdown_summary
+        from agent_pr_gate.gate import validate_pr
+
+        def _as_bool(name: str, default: bool) -> bool:
+            raw = os.environ.get(name, "").strip().lower()
+            if not raw:
+                return default
+            return raw in {"1", "true", "yes", "on"}
+
+        def _as_list(name: str) -> list[str]:
+            raw = os.environ.get(name, "")
+            items: list[str] = []
+            for part in raw.replace("\r", "\n").replace(",", "\n").splitlines():
+                cleaned = part.strip()
+                if cleaned:
+                    items.append(cleaned)
+            return items
+
+        locked_hashes = None
+        locked_file = os.environ.get("INPUT_LOCKED_HASHES_FILE", "").strip()
+        if locked_file:
+            locked_hashes = json.loads(Path(locked_file).read_text(encoding="utf-8"))
+
+        max_diff_raw = os.environ.get("INPUT_MAX_DIFF_LINES", "").strip()
+        max_diff_lines = int(max_diff_raw) if max_diff_raw else None
+
+        result = validate_pr(
+            repo_path=os.environ.get("INPUT_REPO_PATH", ".") or ".",
+            base_ref=os.environ["INPUT_BASE_REF"],
+            head_ref=os.environ.get("INPUT_HEAD_REF", "HEAD") or "HEAD",
+            test_cmd=os.environ["INPUT_TEST_CMD"],
+            mode=os.environ.get("INPUT_MODE", "scoped_bugfix") or "scoped_bugfix",
+            mutation_targets=_as_list("INPUT_MUTATION_TARGETS") or None,
+            flaky_runs=int(os.environ.get("INPUT_FLAKY_RUNS", "3") or "3"),
+            max_diff_lines=max_diff_lines,
+            locked_harness_hashes=locked_hashes,
+            allowed_source_paths=_as_list("INPUT_ALLOWED_SOURCE_PATHS") or None,
+            extra_protected_paths=_as_list("INPUT_EXTRA_PROTECTED_PATHS"),
+            verify_base_revert=_as_bool("INPUT_VERIFY_BASE_REVERT", False),
+            build_cmd=os.environ.get("INPUT_BUILD_CMD", "").strip() or None,
+            smoke_cmd=os.environ.get("INPUT_SMOKE_CMD", "").strip() or None,
+            test_timeout_s=int(os.environ.get("INPUT_TEST_TIMEOUT_S", "120") or "120"),
+            check_base_test_regression=_as_bool("INPUT_CHECK_BASE_TEST_REGRESSION", True),
+            min_changed_line_coverage=float(os.environ.get("INPUT_MIN_CHANGED_LINE_COVERAGE", "0.7") or "0.7"),
+            base_flake_compare_runs=int(os.environ.get("INPUT_BASE_FLAKE_COMPARE_RUNS", "2") or "2"),
+            enable_mutation=_as_bool("INPUT_ENABLE_MUTATION", True),
+        )
+
+        report_path = Path(os.environ.get("INPUT_REPORT_PATH", "agent-pr-gate-report.json") or "agent-pr-gate-report.json")
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+        gh_output = os.environ.get("GITHUB_OUTPUT")
+        if gh_output:
+            with open(gh_output, "a", encoding="utf-8") as fh:
+                fh.write(f"approved={'true' if result.approved else 'false'}\n")
+                fh.write(f"reasons={','.join(result.reasons)}\n")
+                fh.write(f"report-path={report_path}\n")
+
+        summary_md = render_markdown_summary(result)
+        print(summary_md)
+        if _as_bool("INPUT_WRITE_STEP_SUMMARY", True):
+            gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if gh_summary:
+                with open(gh_summary, "a", encoding="utf-8") as fh:
+                    fh.write(summary_md)
+
+        if not result.approved:
+            sys.exit(1)

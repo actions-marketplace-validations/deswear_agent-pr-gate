@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .patterns import is_protected_path, is_test_path, normalize_rel_path
+
+
+def force_rmtree(path: Path) -> None:
+    """Windows-safe recursive directory removal handling read-only git pack/index files."""
+    if not path.exists():
+        return
+
+    def _on_error(func: Any, p: str, _exc_info: Any) -> None:
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        func(p)
+
+    try:
+        shutil.rmtree(path, onexc=_on_error)  # Python 3.12+
+    except TypeError:
+        shutil.rmtree(path, onerror=_on_error)
+
+
+def run_git(repo_path: Path, args: Sequence[str]) -> str:
+    """Run a git command inside repo_path and return stdout."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout
+
+
+def parse_name_status(raw: str) -> List[Tuple[str, str, Optional[str]]]:
+    """Parse `git diff --name-status` output into (status, path_a, path_b) tuples."""
+    items: List[Tuple[str, str, Optional[str]]] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status = parts[0].strip()
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            items.append((status, normalize_rel_path(parts[1]), normalize_rel_path(parts[2])))
+        elif len(parts) >= 2:
+            items.append((status, normalize_rel_path(parts[1]), None))
+    return items
+
+
+def count_diff_lines(raw_numstat: str) -> int:
+    """Sum added and deleted lines from `git diff --numstat` output."""
+    total = 0
+    for line in raw_numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        for col in (parts[0], parts[1]):
+            if col.isdigit():
+                total += int(col)
+    return total
+
+
+def extract_changed_source_lines(
+    repo: Path,
+    base_ref: str,
+    head_ref: str,
+    extra_protected_paths: Sequence[str] = (),
+) -> Dict[str, List[int]]:
+    """Map changed non-test, non-protected source files to their added/modified 1-based line numbers."""
+    raw = run_git(repo, ["diff", "--unified=0", "--no-color", base_ref, head_ref])
+    changed_by_file: Dict[str, List[int]] = {}
+    current_file = ""
+    hunk_re = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+    for line in raw.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_file = ""
+            else:
+                rel = normalize_rel_path(target[2:]) if target.startswith("b/") else normalize_rel_path(target)
+                current_file = (
+                    ""
+                    if (is_test_path(rel) or is_protected_path(rel, extra_protected_paths=extra_protected_paths))
+                    else rel
+                )
+            continue
+        if not current_file:
+            continue
+        m = hunk_re.match(line)
+        if m:
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            if count > 0:
+                changed_by_file.setdefault(current_file, []).extend(range(start, start + count))
+    return changed_by_file
+
+
+def _ensure_commit_present(repo: Path, checkout_dir: Path, sha: str) -> None:
+    """Ensure commit `sha` exists in `checkout_dir`, fetching from local `repo` if needed."""
+    probe = subprocess.run(
+        ["git", "-C", str(checkout_dir), "cat-file", "-e", f"{sha}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode == 0:
+        return
+    subprocess.run(
+        ["git", "-C", str(checkout_dir), "fetch", "--quiet", "--no-tags", str(repo), sha],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def clone_isolated_repo(repo: Path, checkout_dir: Path, base_sha: str, head_sha: str) -> None:
+    """Create an isolated temporary clone of `repo` with both `base_sha` and `head_sha` available."""
+    subprocess.run(
+        ["git", "clone", "--quiet", "--no-hardlinks", str(repo), str(checkout_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    orig_remote = subprocess.run(
+        ["git", "-C", str(repo), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+    )
+    if orig_remote.returncode == 0 and orig_remote.stdout.strip():
+        subprocess.run(
+            ["git", "-C", str(checkout_dir), "remote", "set-url", "origin", orig_remote.stdout.strip()],
+            capture_output=True,
+            text=True,
+        )
+    _ensure_commit_present(repo, checkout_dir, base_sha)
+    _ensure_commit_present(repo, checkout_dir, head_sha)
+
+
+def checkout_clean(checkout_dir: Path, sha: str) -> None:
+    """Force checkout `sha` and remove untracked files/directories inside `checkout_dir`."""
+    subprocess.run(
+        ["git", "-C", str(checkout_dir), "checkout", "--force", "--quiet", sha],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(checkout_dir), "clean", "-fdq"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def split_command(cmd: Sequence[str] | str) -> List[str]:
+    """Split a command string or sequence into argv tokens in a cross-platform way."""
+    if not isinstance(cmd, str):
+        return list(cmd)
+    if os.name == "nt":
+        tokens = shlex.split(cmd, posix=False)
+        cleaned: List[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        return cleaned
+    return shlex.split(cmd, posix=True)
+
+
+def run_command(
+    cmd: Sequence[str] | str,
+    cwd: Path,
+    env: Dict[str, str],
+    timeout_s: int = 120,
+) -> Tuple[int, str]:
+    """Execute a command inside `cwd` with `env` and return (returncode, trailing_output)."""
+    cmd_args = split_command(cmd)
+    proc = subprocess.run(
+        cmd_args,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=max(10, int(timeout_s)),
+    )
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return proc.returncode, output[-4000:]

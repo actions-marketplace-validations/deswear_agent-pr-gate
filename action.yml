@@ -1,5 +1,5 @@
-name: "Agent PR Gate"
-description: "Deterministic verification gates (locked harness hashes, base-revert proof, changed-line coverage, mutation, flake diff, secret guards) for AI-authored PRs."
+name: "Deterministic Agent PR Gate"
+description: "Deterministic verification gates (locked hashes, base-revert proof, coverage, mutation, flake diff) for AI PRs."
 author: "agent-pr-gate contributors"
 
 branding:

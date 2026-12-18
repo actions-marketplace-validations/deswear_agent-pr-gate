@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .gate import VALID_MODES, ValidationResult, snapshot_harness_hashes, validate_pr
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def render_markdown_summary(result: ValidationResult) -> str:

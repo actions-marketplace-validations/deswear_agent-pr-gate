@@ -209,6 +209,10 @@ class CliAndActionTests(unittest.TestCase):
         run_block = run_block_match.group(1) if run_block_match else ""
         self.assertNotIn("${{ inputs.", run_block, "Inputs must be passed via env, never interpolated into run:")
 
+        desc_match = re.search(r'(?m)^description:\s*"([^"]+)"\s*$', text)
+        self.assertIsNotNone(desc_match, "Expected top-level quoted description in action.yml")
+        self.assertLess(len(desc_match.group(1)), 125, "Marketplace description must be < 125 characters")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,5 +37,10 @@ classifiers = [
 [project.scripts]
 agent-pr-gate = "agent_pr_gate.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/deswear/agent-pr-gate"
+Repository = "https://github.com/deswear/agent-pr-gate"
+Issues = "https://github.com/deswear/agent-pr-gate/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]

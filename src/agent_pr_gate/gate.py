@@ -33,6 +33,7 @@ from .patterns import (
     matches_any_glob,
     normalize_rel_path,
 )
+from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit
 
 VALID_MODES: Tuple[str, ...] = (
     "test_only",
@@ -89,6 +90,17 @@ def compute_file_sha256(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _matches_locked_hash(path: Path, expected_sha: str) -> bool:
+    """Compare a file to its locked digest, ignoring only LF/CRLF differences from git's autocrlf."""
+    if compute_file_sha256(path) == expected_sha:
+        return True
+    lf = path.read_bytes().replace(b"\r\n", b"\n")
+    return expected_sha in {
+        hashlib.sha256(lf).hexdigest(),
+        hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest(),
+    }
 
 
 def snapshot_harness_hashes(repo_dir: Path | str, extra_paths: Sequence[str] = ()) -> Dict[str, str]:
@@ -268,8 +280,15 @@ def validate_pr(
     enable_mutation: bool = True,
     mutation_max_mutants: int = 12,
     mutation_time_budget_s: float = 90.0,
+    locked_hashes_file: Optional[Path | str] = None,
 ) -> ValidationResult:
-    """Run deterministic verification gates on a git diff between base_ref and head_ref."""
+    """Run deterministic verification gates on a git diff between base_ref and head_ref.
+
+    Pass `locked_hashes_file` instead of `locked_harness_hashes` to have a lock file kept in the
+    repository read from the base commit, so the PR under review cannot rewrite it.
+    """
+    if locked_hashes_file is not None and locked_harness_hashes is not None:
+        raise ValueError("pass either locked_harness_hashes or locked_hashes_file, not both")
     repo = Path(repo_path)
     reasons: List[str] = []
     checks: Dict[str, Any] = {"mode": mode}
@@ -287,11 +306,31 @@ def validate_pr(
             checks={"mode": mode},
         )
 
-    name_status_raw = run_git(repo, ["diff", "--name-status", base_ref, head_ref])
+    # Pin both refs once, so a branch that moves mid-run cannot mix two commits in one result.
+    base_sha = resolve_commit(repo, base_ref)
+    head_sha = resolve_commit(repo, head_ref)
+
+    locked_source = "caller" if locked_harness_hashes else None
+    if locked_hashes_file is not None:
+        locked_harness_hashes, locked_source, lock_rel = load_trusted_locked_hashes(
+            repo, locked_hashes_file, base_sha, head_sha
+        )
+        if locked_source == "untrusted":
+            reasons.append("locked_hashes_not_on_base")
+        if lock_rel is not None:
+            extra_protected_paths = [*extra_protected_paths, lock_rel]
+    checks["receipt"] = {
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "locked_hashes_sha256": locked_hashes_digest(locked_harness_hashes),
+        "locked_hashes_source": locked_source,
+    }
+
+    name_status_raw = run_git(repo, ["diff", "--name-status", base_sha, head_sha])
     changed = parse_name_status(name_status_raw)
-    numstat_raw = run_git(repo, ["diff", "--numstat", base_ref, head_ref])
+    numstat_raw = run_git(repo, ["diff", "--numstat", base_sha, head_sha])
     total_diff_lines = count_diff_lines(numstat_raw)
-    diff_text = run_git(repo, ["diff", "--unified=3", base_ref, head_ref])
+    diff_text = run_git(repo, ["diff", "--unified=3", base_sha, head_sha])
 
     checks["changed_files"] = [c[1] for c in changed]
     checks["total_diff_lines"] = total_diff_lines
@@ -389,8 +428,6 @@ def validate_pr(
     if analysis["secret_hits"]:
         reasons.append("secret_detected")
 
-    head_sha = run_git(repo, ["rev-parse", head_ref]).strip()
-    base_sha = run_git(repo, ["rev-parse", base_ref]).strip()
     scrubbed_env = build_secret_scrubbed_env()
     checks["deterministic_test_seed"] = {
         "PYTHONHASHSEED": scrubbed_env.get("PYTHONHASHSEED"),
@@ -418,7 +455,7 @@ def validate_pr(
             tampered: List[str] = []
             for rel, expected_sha in locked_harness_hashes.items():
                 p_locked = checkout_dir / normalize_rel_path(rel)
-                if not p_locked.is_file() or compute_file_sha256(p_locked) != expected_sha:
+                if not p_locked.is_file() or not _matches_locked_hash(p_locked, expected_sha):
                     tampered.append(rel)
             checks["locked_harness_checked"] = len(locked_harness_hashes)
             if tampered:
@@ -515,7 +552,7 @@ def validate_pr(
             changed_src_lines: Dict[str, List[int]] = {}
             if changed_source_files and mode in ("scoped_bugfix", "feature_tdd", "product_feature"):
                 changed_src_lines = extract_changed_source_lines(
-                    repo, base_ref, head_ref, extra_protected_paths=extra_protected_paths
+                    repo, base_sha, head_sha, extra_protected_paths=extra_protected_paths
                 )
             if min_changed_line_coverage > 0 and changed_src_lines:
                 changed_py_lines = {

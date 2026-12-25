@@ -87,6 +87,59 @@ agent-pr-gate verify-report --report agent-pr-gate-report.json --base main --hea
 
 It uses the same exit codes. Add `--locked-hashes` to also require the same lock. The report is not signed, so take it from a place the PR author cannot write to, such as a CI artifact.
 
+### 4. Send test problems back to the agent
+
+A missing test or a test that got easier can go back to the agent that wrote the change, so nobody has to wait for a person:
+
+```bash
+agent-pr-gate next-step --report report.json --attempt 1 --output request.json
+# action "ask_agent": give request.json to the agent, let it commit, then check the new head
+agent-pr-gate validate --base main --head HEAD --test-cmd "..." --answer-to request.json --task-file task.md --json-out report.json
+agent-pr-gate next-step --report report.json --attempt 2 --output request.json
+```
+
+| `action` | What your script does |
+| --- | --- |
+| `none` | The PR is approved. |
+| `ask_agent` | Give the request to the agent and validate the new head. |
+| `ask_referee` | An old test expects a new result. Ask a second model, see below. |
+| `reject` | Close the PR. The old code and tests stay. Also after 3 requests (`--max-attempts`). |
+| `ask_human` | Something else is open that a test cannot settle, such as a protected path or a flaky test. |
+
+**Missing test.** The new test has to fail without the change and pass with it, run the lines the request lists, and touch nothing but tests. A refactoring that changes no behaviour cannot pass this, so it ends in `reject`.
+
+**Easier test.** The gate puts the old check back into the new test file and runs it on the new code. If it passes, the agent has to restore it. If it fails, the agent has to fix the code or write a check that is as strict as the old one: "must be 8" instead of "must be 7" is possible, "7 or 8" is not.
+
+**New expected result.** With `--task-file` the gate also runs the old version of each rewritten test on the new code. If it passes and the new test has as many equally strict checks, only the wording changed and nothing more is asked. If it passes but a strict check is gone, the agent has to put it back. If it fails, the old test may only expect another result when a referee confirms it:
+
+```bash
+agent-pr-gate referee-request --report report.json --task-file task.md --output question.json
+# give question.json, and nothing else, to a different model; save its answer as ruling.json
+agent-pr-gate validate ... --answer-to request.json --task-file task.md --ruling ruling.json --author-model model-a
+```
+
+The question holds the task and the old test, not the new code, the new test or the new value. The referee has to quote the task. The gate checks that the quote is in the task and that the value matches the new test. It also rejects the PR if:
+
+- it touches a sensitive path (login, permissions, payments, deletion; set your own with `--sensitive-path`)
+- it touches something a revert does not undo, such as a database migration or a `.sql` file
+- it changes more than 60 source lines (`--max-expected-change-lines`) or 3 source files
+- in a copy, it does not merge onto the base and revert cleanly, or the old tests fail after the revert
+
+Without `--task-file` a new expected result is only listed in the report.
+
+What this does not catch:
+
+- Both models can make the same mistake, or the task itself can be wrong. The gate checks that the quote is real, not that it supports the value. `value_in_quote` in the report tells you whether the value is in the quote.
+- The gate cannot check which model answered. It compares the names your script passes.
+- Sensitive paths are found by file name, not by what the code does.
+- The rehearsal reverts the PR right after the merge. Later commits on the same lines can still block a revert.
+- A strict check that is replaced by an equally strict but unrelated one passes when the old test still passes.
+- In a test that the test command skips or does not collect, a reworded check is only listed in the report. A lost check or a new expected value there is still held back.
+- An old test that fails because the PR renamed a function in the source looks the same as a new result. The agent is asked for the old check, and after 3 requests the PR is rejected.
+- Expected values in constants, fixtures or data files are not compared, only those in the test function and its `parametrize` rows.
+
+The gate calls no model. Your script starts the agents, counts the attempts, and keeps the task, the request, the ruling and the report where the agent cannot write to them.
+
 ## Python API
 
 ```python
@@ -161,6 +214,7 @@ In `scoped_bugfix` mode the gate looks for the cause before it decides. The repo
 - An accepted change without a new test means the existing tests check those lines. It does not prove that the PR fixed a bug. `--verify-base-revert` rejects such a PR.
 - A limit you set with `--max-diff-lines` is a hard cap on the whole diff.
 - `needs_review` is never an approval: `approved` is `false`, the exit code is `3`, and the GitHub Action fails. Read `verdict` to tell it apart from a rejection.
+- A check in an existing Python test that became weaker while the number of assertions stayed the same is rejected as `assertion_weakened`: for example `assertEqual(x, 5)` changed to `assertTrue(x)`, `==` changed to `in`, or a wider tolerance. The report shows both versions and whether the old check still passes on the new code. It only compares checks of the same expression, so it does not catch every trick.
 - Deleted tests, relaxed assertions, edited locked files, protected paths and secrets are always rejected.
 
 ## License

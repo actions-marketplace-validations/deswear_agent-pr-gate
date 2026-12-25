@@ -4,14 +4,26 @@ import hashlib
 import os
 import re
 import shlex
+import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .assertions import check_id, find_changed_expectations, find_weakened_assertions, mark_end_of_tests, put_old_check_back, put_old_tests_back
 from .companion import needs_companion_test
 from .coverage_probe import run_python_changed_line_coverage
-from .decisions import CODE_SUFFIXES, NEEDS_REVIEW, REJECTED, explain_diff_size, explain_missing_test
+from .decisions import ACCEPTED, CODE_SUFFIXES, NEEDS_REVIEW, REJECTED, explain_diff_size, explain_missing_test
+from .expected_change import (
+    MAX_SOURCE_FILES,
+    MAX_SOURCE_LINES,
+    irreversible_paths,
+    judge,
+    load_task_text,
+    rehearse_revert,
+    sensitive_paths,
+    source_size,
+)
 from .git_ops import (
     checkout_clean,
     clone_isolated_repo,
@@ -38,7 +50,9 @@ from .patterns import (
     normalize_rel_path,
 )
 from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit
+from .retry import check_answer
 
+MAX_OLD_CHECKS = 5  # each one is a full run of the tests
 VALID_MODES: Tuple[str, ...] = (
     "test_only",
     "lint_only",
@@ -295,6 +309,12 @@ def validate_pr(
     mutation_max_mutants: int = 12,
     mutation_time_budget_s: float = 90.0,
     locked_hashes_file: Optional[Path | str] = None,
+    answer_to: Optional[Mapping[str, Any]] = None,
+    task_file: Optional[Path | str] = None,
+    ruling: Optional[Mapping[str, Any]] = None,
+    author_model: Optional[str] = None,
+    sensitive_path_globs: Optional[Sequence[str]] = None,
+    max_expected_change_lines: int = MAX_SOURCE_LINES,
 ) -> ValidationResult:
     """Run deterministic verification gates on a git diff between base_ref and head_ref.
 
@@ -339,6 +359,14 @@ def validate_pr(
         "locked_hashes_sha256": locked_hashes_digest(locked_harness_hashes),
         "locked_hashes_source": locked_source,
     }
+
+    needs_failing_test = False
+    if answer_to is not None:
+        answer = check_answer(repo, answer_to, base_sha, head_sha)
+        checks["answer_to_request"] = answer
+        reasons.extend(answer["problems"])
+        needs_failing_test = answer["needs_failing_test"]
+        verify_base_revert = verify_base_revert or needs_failing_test  # the new test has to fail without the change
 
     name_status_raw = run_git(repo, ["diff", "--name-status", base_sha, head_sha])
     changed = parse_name_status(name_status_raw)
@@ -448,6 +476,27 @@ def validate_pr(
         and not analysis["tautology_hits"]
     ):
         reasons.append("tautological_test")
+    weakened: List[Dict[str, Any]] = []
+    expectations: List[Dict[str, Any]] = []
+    for _status, path_a, path_b in changed:
+        path_new = path_b or path_a
+        if not is_test_path(path_a) or not path_new.lower().endswith(".py"):
+            continue
+        old_blob, new_blob = read_blob(repo, base_sha, path_a), read_blob(repo, head_sha, path_new)
+        for item in find_weakened_assertions(old_blob, new_blob):
+            weakened.append({"path": path_new, "base_path": path_a, "old_check_on_new_code": "not_run", **item})
+        for item in find_changed_expectations(old_blob, new_blob):
+            expectations.append({"path": path_new, "base_path": path_a, "id": check_id(path_new, item["test"], item["before"]), **item})
+    if weakened:
+        checks["weakened_assertions"] = weakened
+        reasons.append("assertion_weakened")
+    prove_expectations = False
+    if expectations:
+        checks["changed_expectations"] = expectations
+        # Only a caller that has no person in the loop needs proof. Everyone else gets the list in the report.
+        prove_expectations = task_file is not None or ruling is not None or bool((answer_to or {}).get("checks_to_rewrite"))
+        task = load_task_text(repo, task_file, base_sha, head_sha) if task_file is not None else None
+
     behaviour_files = [
         p
         for p in dict.fromkeys(changed_source_files)
@@ -462,7 +511,7 @@ def validate_pr(
         enable_mutation = enable_mutation and bool(mutation_targets)
     explain_test_gap = False
     if mode in ("scoped_bugfix", "feature_tdd", "product_feature") and source_touched and analysis["added_asserts"] == 0:
-        if mode == "scoped_bugfix" and behaviour_files:
+        if mode == "scoped_bugfix" and behaviour_files and not needs_failing_test:
             explain_test_gap = True  # decided below, once coverage and mutation have run
         else:
             reasons.append("missing_companion_test")
@@ -580,6 +629,24 @@ def validate_pr(
                 }
         else:
             checks["failure_kind"] = "passed"
+            for item in weakened[:MAX_OLD_CHECKS]:
+                spliced = put_old_check_back(
+                    read_blob(repo, base_sha, item["base_path"]) or b"", read_blob(repo, head_sha, item["path"]) or b"", item
+                )
+                ran = tmp_parent / "ran.txt"
+                ran.unlink(missing_ok=True)
+                spliced = mark_end_of_tests(spliced, {item["test"]: "ran"}, str(ran)) if spliced else None
+                if spliced is None:
+                    continue
+                (checkout_dir / item["path"]).write_bytes(spliced)
+                try:
+                    old_rc, _ = run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+                    if old_rc != 0 or ran.is_file():
+                        item["old_check_on_new_code"] = "passes" if old_rc == 0 else "fails"
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    checkout_clean(checkout_dir, head_sha)
             if check_base_test_regression:
                 head_static_defs = count_static_test_defs(checkout_dir)
                 head_summary = parse_test_summary(last_out)
@@ -609,6 +676,81 @@ def validate_pr(
                         and head_summary["skipped"] > base_summary["skipped"]
                     ):
                         reasons.append("skipped_test_increased")
+
+            if prove_expectations:
+
+                def run_old_tests(items: Sequence[Dict[str, Any]], whole_files: bool) -> str:
+                    """Run old tests on the new code: `fails`, `not_run` (at least one never reached its end) or `passes`."""
+                    ran = tmp_parent / "ran.txt"
+                    ran.unlink(missing_ok=True)
+                    labels: Dict[Tuple[str, str], str] = {}
+                    for i in items:
+                        labels.setdefault((i["path"], i["test"]), str(len(labels)))
+                    try:
+                        for path, base_path in dict.fromkeys((i["path"], i["base_path"]) for i in items):
+                            tests = {test: label for (p, test), label in labels.items() if p == path}
+                            old = read_blob(repo, base_sha, base_path)
+                            restored = old if whole_files else put_old_tests_back(old, read_blob(repo, head_sha, path), list(tests))
+                            restored = mark_end_of_tests(restored, tests, str(ran)) if restored else None
+                            if restored is None:
+                                return "fails"
+                            (checkout_dir / path).write_bytes(restored)
+                        if run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)[0] != 0:
+                            return "fails"
+                        reached = set(ran.read_text(encoding="utf-8").split()) if ran.is_file() else set()
+                        return "passes" if reached == set(labels.values()) else "not_run"
+                    except subprocess.TimeoutExpired:
+                        return "fails"
+                    finally:
+                        checkout_clean(checkout_dir, head_sha)
+
+                # The whole old files first: they still have the helpers that the PR may have moved.
+                together = run_old_tests(expectations, whole_files=True)
+                by_test: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+                for item in expectations:
+                    item["old_test_on_new_code"] = together
+                    by_test.setdefault((item["path"], item["test"]), []).append(item)
+                if together != "passes":
+                    for group in list(by_test.values())[:MAX_OLD_CHECKS]:
+                        outcome = run_old_tests(group, whole_files=False)
+                        for item in group:
+                            if together == "fails" or outcome == "passes":
+                                item["old_test_on_new_code"] = outcome
+                for item in expectations:
+                    # Where the old test still passes, the PR only rewrote the test. A reworded check in a test that this
+                    # command never runs shows no new result either. A new value does, whether the test ran or not.
+                    status = item["old_test_on_new_code"]
+                    item["open"] = status == "fails" or status == "not_run" and item["kind"] != "check_gone"
+                # A test that lost a strict check protects less, even if the old one still passes today.
+                if any(i["protection_lost"] and not i["open"] for i in expectations):
+                    reasons.append("old_check_missing")
+                open_items = [i for i in expectations if i["open"]]
+                if open_items:
+                    paths = list(dict.fromkeys(p for _status, a, b in changed for p in (a, b) if p))
+                    sensitive, irreversible = sensitive_paths(paths, sensitive_path_globs), irreversible_paths(paths)
+                    changed_lines, files = source_size(repo, base_sha, head_sha)
+                    problem, results = judge(open_items, task, ruling, base_sha, author_model)
+                    rehearsal_dir = tmp_parent / "rehearsal"
+                    clone_isolated_repo(repo, rehearsal_dir, base_sha, head_sha)
+                    rehearsal = rehearse_revert(rehearsal_dir, base_sha, head_sha, test_cmd, scrubbed_env, test_timeout_s)
+                    if sensitive:
+                        reasons.append("expected_change_in_sensitive_path")
+                    if irreversible:
+                        reasons.append("expected_change_not_reversible")
+                    if changed_lines > max_expected_change_lines or len(files) > MAX_SOURCE_FILES:
+                        reasons.append("expected_change_too_large")
+                    if not rehearsal["ok"]:
+                        reasons.append("revert_rehearsal_failed")
+                    if problem:
+                        reasons.append(problem)
+                    checks["expected_change"] = {
+                        "source_lines": changed_lines,
+                        "source_files": len(files),
+                        "sensitive_paths": sensitive,
+                        "irreversible_paths": irreversible,
+                        "revert_rehearsal": rehearsal,
+                        "rulings": results,
+                    }
 
             changed_src_lines: Dict[str, List[int]] = {}
             if changed_source_files and mode in ("scoped_bugfix", "feature_tdd", "product_feature"):
@@ -699,6 +841,19 @@ def validate_pr(
             ),
             "missing_companion_test",
         )
+    elif needs_failing_test and behaviour_files:
+        # The new test already failed without the change, so only the lines it leaves open matter here.
+        gap = explain_missing_test(
+            behaviour_files, checks.get("changed_line_coverage"), checks.get("mutation"), min_changed_line_coverage
+        )
+        coverage = checks.get("changed_line_coverage") or {}
+        measured = coverage.get("measured") and coverage.get("total_lines", 0) > 0
+        # A file the gate cannot measure stays open, even if another file's test is good.
+        unmeasured = [p for p in gap["files_without_proof"] if not p.lower().endswith(".py")]
+        still_open = gap["lines_not_run_by_tests"] or gap["lines_run_but_not_checked"] or unmeasured
+        if gap["outcome"] == NEEDS_REVIEW and measured and not still_open:
+            gap.update(outcome=ACCEPTED, why="the new test fails without the change, and no requested line is left open")
+        decide(gap, "missing_companion_test")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     deduped_review = [r for r in dict.fromkeys(review_reasons) if r not in deduped_reasons]

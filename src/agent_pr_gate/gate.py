@@ -11,10 +11,21 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .assertions import check_id, find_changed_expectations, find_weakened_assertions, mark_end_of_tests, put_old_check_back, put_old_tests_back
+from .assertions import (
+    check_id,
+    find_changed_expectations,
+    find_renamed_tests,
+    find_weakened_assertions,
+    mark_end_of_tests,
+    mark_start_of_tests,
+    only_renames,
+    put_old_check_back,
+    put_old_tests_back,
+)
 from .companion import needs_companion_test
 from .coverage_probe import run_python_changed_line_coverage
 from .decisions import ACCEPTED, CODE_SUFFIXES, NEEDS_REVIEW, REJECTED, explain_diff_size, explain_missing_test
+from .edits import CHECKS_KEPT, edit_problem, mark_checks, run_problem
 from .expected_change import (
     MAX_SOURCE_FILES,
     MAX_SOURCE_LINES,
@@ -52,7 +63,8 @@ from .patterns import (
 )
 from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit
 from .retry import check_answer
-from .strength import MAX_MUTANTS, compare_edited_tests, missed_bugs, split_results
+from .secret_access import CI_FILES, new_secret_names, scan_commits
+from .strength import MAX_MUTANTS, compare_edited_tests, edited_tests, missed_bugs, split_results
 
 MAX_OLD_CHECKS = 5  # each one is a full run of the tests
 VALID_MODES: Tuple[str, ...] = (
@@ -386,6 +398,19 @@ def validate_pr(
     checks["changed_files"] = [c[1] for c in changed]
     checks["total_diff_lines"] = total_diff_lines
 
+    secret_access = scan_commits(repo, base_sha, head_sha)
+    if secret_access:
+        # Stop here: the build and test commands would run the code of the PR.
+        checks["secret_access"] = secret_access
+        return ValidationResult(approved=False, reasons=["secret_access"], checks=checks)
+    new_secrets = {
+        path: names
+        for path in dict.fromkeys(p for _status, a, b in changed for p in (a, b) if p and CI_FILES.match(p))
+        if (names := new_secret_names(read_blob(repo, base_sha, path), read_blob(repo, head_sha, path)))
+    }
+    if new_secrets:
+        checks["new_secrets_in_ci"] = new_secrets
+
     if not changed:
         reasons.append("empty_diff")
 
@@ -475,6 +500,21 @@ def validate_pr(
     analysis = analyze_diff(diff_text, extra_secret_patterns=extra_secret_patterns)
     checks["diff_analysis"] = analysis
 
+    test_edits: List[Dict[str, Any]] = []
+    renamed: List[Dict[str, Any]] = []
+    just_renames = bool(changed)
+    for _status, path_a, path_b in changed:
+        path_new = path_b or path_a
+        blobs = (read_blob(repo, base_sha, path_a), read_blob(repo, head_sha, path_new)) if path_new.endswith(".py") else (None, None)
+        just_renames = just_renames and is_test_path(path_a) and only_renames(*blobs)
+        for before, after in find_renamed_tests(*blobs) if is_test_path(path_a) and is_test_path(path_new) else []:
+            renamed.append({"path": path_new, "base_path": path_a, "before": before, "after": after, "status": "not_measured"})
+            name = before.rpartition(".")[2]
+            if name in analysis["deleted_test_names"]:  # once for each rename, so a second test with this name still counts
+                analysis["deleted_test_names"].remove(name)
+    if renamed:
+        checks["renamed_tests"] = renamed  # accepted below, once the test command is seen to run them
+
     if analysis["deleted_test_names"]:
         reasons.append("test_deleted")
     if analysis["skip_hits"] or analysis["removed_asserts"] > analysis["added_asserts"]:
@@ -486,8 +526,17 @@ def validate_pr(
         and analysis["added_lines_in_tests"] > 0
         and analysis["added_asserts"] == 0
         and not analysis["tautology_hits"]
+        and not just_renames
     ):
-        reasons.append("tautological_test")
+        test_edits = [
+            {"path": path_b or path_a, "base_path": path_a, "old": read_blob(repo, base_sha, path_a), "new": read_blob(repo, head_sha, path_b or path_a)}
+            for _status, path_a, path_b in changed
+        ]
+        # An edit that keeps every check needs no new one. Whether the checks still run is measured below.
+        checks["edited_tests_only"] = {"accepted": False, "why": edit_problem(test_edits) or "the edited tests could not be measured"}
+        if edit_problem(test_edits):
+            reasons.append("tautological_test")
+            test_edits = []
     private: Dict[str, Any] = {}
     weakened: List[Dict[str, Any]] = []
     expectations: List[Dict[str, Any]] = []
@@ -550,7 +599,8 @@ def validate_pr(
             base_static_defs = count_static_test_defs(checkout_dir)
             base_rc, base_out = run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
             base_summary = parse_test_summary(base_out)
-            checkout_clean(checkout_dir, head_sha)
+            # Nothing is built yet, so an ignored file here comes from the base run and could make a broken PR pass.
+            checkout_clean(checkout_dir, head_sha, remove_ignored=True)
         else:
             checkout_clean(checkout_dir, head_sha)
 
@@ -660,6 +710,70 @@ def validate_pr(
                     pass
                 finally:
                     checkout_clean(checkout_dir, head_sha)
+            if renamed:
+
+                def started(sha: str, path_key: str, name_key: str) -> set:
+                    """Run the tests of one commit and return the numbers of the renamed tests that started."""
+                    ran = tmp_parent / "ran.txt"
+                    ran.unlink(missing_ok=True)
+                    try:
+                        checkout_clean(checkout_dir, sha)
+                        for path in dict.fromkeys(item[path_key] for item in renamed):
+                            tests = {item[name_key]: str(n) for n, item in enumerate(renamed) if item[path_key] == path}
+                            for name, label in tests.items():
+                                target = checkout_dir / path
+                                marked = mark_start_of_tests(target.read_bytes(), {name: label}, str(ran))
+                                if marked is None:
+                                    unmarked.add(label)
+                                else:
+                                    target.write_bytes(marked)
+                        run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+                    except subprocess.TimeoutExpired:
+                        unmarked.update(str(n) for n in range(len(renamed)))
+                    finally:
+                        checkout_clean(checkout_dir, head_sha)
+                    return set(ran.read_text(encoding="utf-8").split()) if ran.is_file() else set()
+
+                unmarked: set = set()
+                runs_now = started(head_sha, "path", "after")
+                ran_before = started(base_sha, "base_path", "before") if len(runs_now) < len(renamed) else set()
+                for n, item in enumerate(renamed):
+                    label = str(n)
+                    if label in runs_now:
+                        item["status"] = "runs"
+                    elif label not in unmarked:
+                        item["status"] = "no_longer_runs" if label in ran_before else "never_ran"
+            if test_edits:
+
+                def reached(sha: str, use_old: bool) -> Optional[Tuple[set, Dict[str, str]]]:
+                    """Run the edited tests of one commit and return the labels they reached and all labels."""
+                    ran = tmp_parent / "ran.txt"
+                    ran.unlink(missing_ok=True)
+                    labels: Dict[str, str] = {}
+                    try:
+                        checkout_clean(checkout_dir, sha)
+                        for item in test_edits:
+                            marked = mark_checks(item["old"], item["new"], use_old, str(ran), item["path"])
+                            if marked is None:
+                                return None
+                            (checkout_dir / item["base_path" if use_old else "path"]).write_bytes(marked[0])
+                            labels.update(marked[1])
+                        run_command(test_cmd, checkout_dir, scrubbed_env, timeout_s=test_timeout_s)
+                    except subprocess.TimeoutExpired:
+                        return None
+                    finally:
+                        checkout_clean(checkout_dir, head_sha)
+                    return set(ran.read_text(encoding="utf-8").splitlines()) if ran.is_file() else set(), labels
+
+                now = reached(head_sha, use_old=False)
+                if now is not None and now[1]:
+                    # The base run is only needed for checks that did not run now: did they run before?
+                    before_run = reached(base_sha, use_old=True) if set(now[1]) - now[0] else (set(), {})
+                    if before_run is not None:
+                        problem = run_problem(before_run[0], now[0], now[1])
+                        checks["edited_tests_only"] = {"accepted": problem is None, "why": problem or CHECKS_KEPT}
+                elif now is not None:
+                    checks["edited_tests_only"] = {"accepted": True, "why": "only comments or layout changed"}
             if check_base_test_regression:
                 head_static_defs = count_static_test_defs(checkout_dir)
                 head_summary = parse_test_summary(last_out)
@@ -912,6 +1026,26 @@ def validate_pr(
         if gap["outcome"] == ACCEPTED and "mutation_inconclusive" in review_reasons:
             review_reasons.remove("mutation_inconclusive")  # no mutant fits the changed lines, but undoing them fails the test
         decide(gap, "missing_companion_test")
+
+    if test_edits:
+        compared = {item["path"]: item for item in checks.get("test_strength") or []}
+        for item in test_edits if checks["edited_tests_only"]["accepted"] else []:
+            result = compared.get(item["path"])
+            # The check can stay and still test nothing, for example `result = 5` in place of a call.
+            if result and result["lost_count"]:
+                why = f"after the edit {item['path']} catches fewer planted bugs than before"
+            elif edited_tests(item["old"], item["new"]) and not (result and result["caught_by_old"]):
+                why = f"planted bugs could not show that {item['path']} still protects as much"
+            else:
+                continue
+            checks["edited_tests_only"] = {"accepted": False, "why": why}
+        if not checks["edited_tests_only"]["accepted"]:
+            reasons.append("tautological_test")
+
+    unproven = [item for item in renamed if item["status"] in ("not_measured", "no_longer_runs")]
+    if unproven:  # a new name can also take a test out of the test command
+        analysis["deleted_test_names"].extend(item["before"].rpartition(".")[2] for item in unproven)
+        reasons.append("test_deleted")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     deduped_review = [r for r in dict.fromkeys(review_reasons) if r not in deduped_reasons]

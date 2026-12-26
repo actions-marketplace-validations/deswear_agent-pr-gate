@@ -2,12 +2,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .auto_log import (
+    COOLDOWN_HOURS,
+    MAX_REVERTS,
+    REVERT_WINDOW_HOURS,
+    create_log,
+    may_merge,
+    read_log,
+    record_merge,
+    record_revert,
+    reopen,
+    revert_check,
+)
 from .expected_change import MAX_SOURCE_LINES, load_task_text, referee_request
-from .gate import VALID_MODES, ValidationResult, snapshot_harness_hashes, validate_pr
+from .git_ops import clone_isolated_repo, force_rmtree
+from .gate import build_secret_scrubbed_env, VALID_MODES, ValidationResult, snapshot_harness_hashes, validate_pr
 from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit, verify_report
 from .retry import DEFAULT_MAX_ATTEMPTS, next_step
 
@@ -44,6 +59,29 @@ def _render_decisions(decisions: Sequence[Dict[str, Any]]) -> List[str]:
             lines.append(f"- Lines that can break without a test failing: `{_line_list(item['lines_run_but_not_checked'])}`")
         if item["files_without_proof"]:
             lines.append(f"- Files where the gate could not test a deliberate break: `{', '.join(item['files_without_proof'])}`")
+    return lines
+
+
+STRENGTH_STATUS = {
+    "unsupported_runner": "not compared, the test command does not start with `python -m`",
+    "old_test_fails_on_new_code": "not compared, the old test fails on the new code",
+    "no_target_function_found": "not compared, no project function called by the test was found",
+    "nothing_to_break": "not compared, the called functions have no line the gate can break",
+    "new_test_file_fails_alone": "not compared, the new test file fails when it runs alone",
+    "out_of_time": "compared until the time ran out",
+}
+
+
+def _render_strength(files: Sequence[Dict[str, Any]]) -> List[str]:
+    """Render whether edited tests still catch what the old versions caught."""
+    lines: List[str] = ["", "### Edited tests: old and new version against the same bugs", ""] if files else []
+    for item in files:
+        count = f"{item['caught_by_old']} of {item['mutants_tested']} deliberate bugs caught by the old test, {item['lost_count']} of them by no test now"
+        status = STRENGTH_STATUS.get(item["status"])
+        parts = [part for part in (status, count if item["mutants_tested"] else None) if part]
+        lines.append(f"- `{item['path']}`: {'; '.join(parts)}")
+        if item["lost_count"]:
+            lines.append(f"  - Checked less than before: `{', '.join(item['functions_checked_less'])}`")
     return lines
 
 
@@ -109,6 +147,9 @@ def render_markdown_summary(result: ValidationResult) -> str:
             f"(changed-line `{mut.get('changed_line_mutants_killed', 0)}/{mut.get('changed_line_mutants_tested', 0)}`)"
         )
 
+    lines += [f"- **Warning:** {text}" for text in result.checks.get("warnings", [])]
+    lines += _render_strength(result.checks.get("test_strength", []))
+
     weakened = result.checks.get("weakened_assertions")
     if weakened:
         lines += ["", "### Assertions that check less than before", ""]
@@ -168,6 +209,9 @@ def _render_text_summary(result: ValidationResult) -> str:
         parts.append(f"{item['topic']}: {item['outcome']}, {item['why']}")
     for item in result.checks.get("changed_expectations", []):
         parts.append(f"expected result changed: {item['path']}:{item['line']} {item['test']}, {_expectation_text(item)}")
+    parts += [f"warning: {text}" for text in result.checks.get("warnings", [])]
+    for item in result.checks.get("test_strength", []):
+        parts.append(f"edited test: {item['path']} {item['status']}, {item['lost_count']} bugs no longer caught")
     if "flaky_runs" in result.checks:
         parts.append(f"flaky_runs: {result.checks['flaky_runs']}")
     for change in result.checks.get("locked_file_changes", []):
@@ -283,6 +327,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Additional secret regex as NAME=REGEX (repeatable)",
     )
+    val.add_argument("--block-weaker-tests", action="store_true", help="Reject an edited test that catches fewer bugs than before; always on with --task-file and --answer-to")
+    val.add_argument("--private-report", default=None, help="Also write which bugs were planted to this file, for the maintainer only; outside the repository")
+    val.add_argument("--previous-private-report", default=None, help="Private report of the attempt before; the bugs it lists are tried again")
+    val.add_argument("--mutation-seed", default=None, help="Repeat the choice of a private report (default: random; a known seed lets the author predict the bugs)")
     val.add_argument("--answer-to", default=None, help="Request JSON from next-step that this head answers; keep it where the PR author cannot write")
     val.add_argument("--task-file", default=None, help="Text of the task. With it, a changed expected value needs a ruling instead of a note in the report")
     val.add_argument("--ruling", default=None, help="Answer of the referee to referee-request, as JSON")
@@ -335,6 +383,24 @@ def build_parser() -> argparse.ArgumentParser:
     ref.add_argument("--task-file", required=True, help="Text of the task, the same file as for validate")
     ref.add_argument("--output", default=None, help="Write the JSON to a file instead of stdout")
 
+    log = subparsers.add_parser(
+        "auto-log", help="Keep automatic changes of an expected result easy to revert: cooldown per file and a switch."
+    )
+    log.add_argument("action", choices=["init", "check", "merged", "reverted", "reopen"])
+    log.add_argument("--log", required=True, help="JSON log, kept where agents cannot write")
+    log.add_argument("--report", default=None, help="Approved JSON report (check and merged)")
+    log.add_argument("--commit", default=None, help="Commit on the main branch that merged the PR (merged and reverted)")
+    log.add_argument("--cooldown-hours", type=float, default=COOLDOWN_HOURS, help=f"default: {COOLDOWN_HOURS:g}")
+    log.add_argument("--max-reverts", type=int, default=MAX_REVERTS, help=f"Reverts that close the automatic path (default: {MAX_REVERTS})")
+    log.add_argument("--window-hours", type=float, default=REVERT_WINDOW_HOURS, help=f"Time in which they count (default: {REVERT_WINDOW_HOURS:g})")
+
+    rev = subparsers.add_parser("revert-check", help="Revert a merged commit on the current branch in a copy and run the tests.")
+    rev.add_argument("--repo", default=".", help="Path to git repository (default: .)")
+    rev.add_argument("--commit", required=True, help="Merged commit to revert")
+    rev.add_argument("--onto", default="HEAD", help="Current state of the branch (default: HEAD)")
+    rev.add_argument("--test-cmd", required=True, help="Test command to run after the revert")
+    rev.add_argument("--test-timeout", type=int, default=120, help="Timeout in seconds (default: 120)")
+
     return parser
 
 
@@ -367,6 +433,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         try:
             answer_to = json.loads(Path(args.answer_to).read_text(encoding="utf-8")) if args.answer_to else None
+            previous = json.loads(Path(args.previous_private_report).read_text(encoding="utf-8")) if args.previous_private_report else None
+            if previous is not None and not isinstance(previous, dict):
+                raise ValueError("--previous-private-report must be a JSON object")
+            private_path = Path(args.private_report).resolve() if args.private_report else None
+            if private_path and private_path.is_relative_to(Path(args.repo).resolve()):
+                raise ValueError("--private-report must be outside the repository, where the PR author cannot read it")
             if answer_to is not None and not isinstance(answer_to, dict):
                 raise ValueError("--answer-to must be a JSON object")
             ruling = json.loads(Path(args.ruling).read_text(encoding="utf-8")) if args.ruling else None
@@ -383,6 +455,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_diff_lines=args.max_diff_lines,
                 locked_hashes_file=args.locked_hashes,
                 answer_to=answer_to,
+                previous_private_report=previous,
+                mutation_seed=args.mutation_seed,
+                block_weaker_tests=args.block_weaker_tests,
                 task_file=args.task_file,
                 ruling=ruling,
                 author_model=args.author_model,
@@ -406,6 +481,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Validation error: {exc}", file=sys.stderr)
             return 2
 
+        if private_path:
+            private_path.parent.mkdir(parents=True, exist_ok=True)
+            private_path.unlink(missing_ok=True)
+            with open(os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(result.private, indent=2) + "\n")
         if args.json_out:
             json_path = Path(args.json_out)
             json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +505,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.write(_render_text_summary(result))
 
         return {"approved": 0, "rejected": 1, "needs_review": 3}[result.verdict]
+
+    if args.command == "auto-log":
+        try:
+            path = Path(args.log)
+            if args.action in ("check", "merged") and not args.report or args.action in ("merged", "reverted") and not args.commit:
+                raise ValueError("check needs --report, merged needs --report and --commit, reverted needs --commit")
+            report = json.loads(Path(args.report).read_text(encoding="utf-8")) if args.report else {}
+            if not isinstance(report, dict):
+                raise ValueError("report must be a JSON object")
+            if args.action == "check":
+                answer = may_merge(read_log(path), report, args.cooldown_hours, args.max_reverts, args.window_hours)
+                print(json.dumps(answer, indent=2))
+                return 0 if answer["action"] == "merge" else 1
+            if args.action == "init":
+                create_log(path)
+            elif args.action == "merged":
+                print("logged" if record_merge(path, report, args.commit) else "nothing to log: no expected result changed")
+            elif args.action == "reverted":
+                record_revert(path, args.commit)
+            else:
+                reopen(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Auto log error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.command == "revert-check":
+        tmp = Path(tempfile.mkdtemp(prefix="agent_pr_gate_revert_"))
+        try:
+            repo = Path(args.repo)
+            commit, tip = resolve_commit(repo, args.commit), resolve_commit(repo, args.onto)
+            clone_isolated_repo(repo, tmp / "repo", commit, tip)
+            outcome = revert_check(tmp / "repo", commit, tip, args.test_cmd, build_secret_scrubbed_env(), args.test_timeout)
+        except Exception as exc:
+            print(f"Revert check error: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            force_rmtree(tmp)
+        print(json.dumps(outcome, indent=2))
+        return 0 if outcome["ok"] else 1
 
     if args.command == "referee-request":
         try:

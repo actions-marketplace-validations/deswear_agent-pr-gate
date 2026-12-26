@@ -6,10 +6,51 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .expected_change import MAX_SOURCE_LINES, load_task_text, referee_request
 from .gate import VALID_MODES, ValidationResult, snapshot_harness_hashes, validate_pr
 from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit, verify_report
+from .retry import DEFAULT_MAX_ATTEMPTS, next_step
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
+
+
+def _diff_lines(sign: str, code: str) -> List[str]:
+    """Render code from the PR inside a fenced block that the code itself cannot close."""
+    return [f"  {sign} {line}" for line in code[:300].splitlines()]
+
+
+def _line_list(by_file: Dict[str, List[int]]) -> str:
+    return "; ".join(f"{path}: {', '.join(map(str, lines))}" for path, lines in by_file.items())
+
+
+def _render_decisions(decisions: Sequence[Dict[str, Any]]) -> List[str]:
+    """Render why a large diff or a missing test was accepted, rejected or sent to a person."""
+    lines: List[str] = []
+    for item in decisions:
+        title = "Large diff" if item["topic"] == "diff_size" else "No new test"
+        lines += ["", f"### {title}: {item['outcome'].replace('_', ' ')}", "", item["why"][0].upper() + item["why"][1:] + "."]
+        if item["topic"] == "diff_size":
+            lines += ["", "| File | Changed lines | Moved | Kind |", "| --- | --- | --- | --- |"]
+            for entry in item["files"][:20]:
+                path = entry["path"].replace("|", "\\|")
+                lines.append(f"| `{path}` | {entry['lines']} | {entry.get('moved_lines', 0)} | {entry['kind'].replace('_', ' ')} |")
+            if len(item["files"]) > 20:
+                lines += ["", f"{len(item['files']) - 20} smaller files are listed in the JSON report."]
+            continue
+        lines.append("")
+        if item["lines_not_run_by_tests"]:
+            lines.append(f"- Lines no test runs: `{_line_list(item['lines_not_run_by_tests'])}`")
+        if item["lines_run_but_not_checked"]:
+            lines.append(f"- Lines that can break without a test failing: `{_line_list(item['lines_run_but_not_checked'])}`")
+        if item["files_without_proof"]:
+            lines.append(f"- Files where the gate could not test a deliberate break: `{', '.join(item['files_without_proof'])}`")
+    return lines
+
+
+def _expectation_text(item: Dict[str, Any]) -> str:
+    if item["kind"] == "expected_value":
+        return f"expected {', '.join(item['old_expected']) or 'another value'}, now {', '.join(item['new_expected']) or 'something else'}"
+    return "the old check is gone" if item["kind"] == "check_gone" else "a row of the test table is gone or changed"
 
 
 def _locked_change_status(change: Dict[str, Any]) -> str:
@@ -18,7 +59,7 @@ def _locked_change_status(change: Dict[str, Any]) -> str:
 
 def render_markdown_summary(result: ValidationResult) -> str:
     """Render a concise Markdown summary suitable for GitHub Actions step summaries."""
-    status = "APPROVED" if result.approved else "REJECTED"
+    status = result.verdict.upper().replace("_", " ")
     lines: List[str] = [
         f"## agent-pr-gate: {status}",
         "",
@@ -34,6 +75,8 @@ def render_markdown_summary(result: ValidationResult) -> str:
         lines.append(f"- **Rejection reasons:** {', '.join(f'`{r}`' for r in result.reasons)}")
     else:
         lines.append("- **Rejection reasons:** none")
+    if result.review_reasons:
+        lines.append(f"- **A person has to decide on:** {', '.join(f'`{r}`' for r in result.review_reasons)}")
 
     if "no_test_needed" in result.checks:
         lines.append("- **Companion test:** not needed, only docs, comments or version strings changed")
@@ -66,6 +109,39 @@ def render_markdown_summary(result: ValidationResult) -> str:
             f"(changed-line `{mut.get('changed_line_mutants_killed', 0)}/{mut.get('changed_line_mutants_tested', 0)}`)"
         )
 
+    weakened = result.checks.get("weakened_assertions")
+    if weakened:
+        lines += ["", "### Assertions that check less than before", ""]
+        for item in weakened:
+            old = {"passes": "the old check still passes", "fails": "the old check fails"}.get(
+                item.get("old_check_on_new_code", ""), "the old check was not run"
+            )
+            lines.append(f"- `{item['path']}:{item['line']}` in `{item['test']}`: {item['why']}; {old} on the new code")
+            lines += ["  ```diff", *_diff_lines("-", item["before"]), *_diff_lines("+", item["after"]), "  ```"]
+
+    expectations = result.checks.get("changed_expectations")
+    if expectations:
+        rulings = {r["id"]: r for r in (result.checks.get("expected_change") or {}).get("rulings", [])}
+        lines += ["", "### The expected result changed", ""]
+        for item in expectations:
+            lines.append(f"- `{item['path']}:{item['line']}` in `{item['test']}`: {_expectation_text(item)}")
+            after = _diff_lines("+", item["after"]) if item["after"] else []
+            lines += ["  ```diff", *_diff_lines("-", item["before"]), *after, "  ```"]
+            if item.get("old_test_on_new_code") == "passes":
+                lines.append("  - The old test still passes on the new code.")
+            elif item.get("old_test_on_new_code") == "not_run":
+                lines.append("  - The test command never ran this test to its end, so nothing shows whether the result changed.")
+            answer = rulings.get(item["id"])
+            if answer and answer["problem"]:
+                lines.append(f"  - Not confirmed: {answer['problem']}")
+            elif answer:
+                lines.append(f"  - Confirmed by `{answer['model'] or 'unnamed model'}` with this part of the task: {json.dumps(answer['quote'], ensure_ascii=False)}")
+    rehearsal = (result.checks.get("expected_change") or {}).get("revert_rehearsal")
+    if rehearsal:
+        lines.append(f"- **Revert rehearsal:** {'passed' if rehearsal['ok'] else rehearsal['problem']}")
+
+    lines += _render_decisions(result.checks.get("decisions", []))
+
     changes = result.checks.get("locked_file_changes")
     if changes:
         lines += ["", "### Locked files that changed", ""]
@@ -82,10 +158,16 @@ def render_markdown_summary(result: ValidationResult) -> str:
 
 
 def _render_text_summary(result: ValidationResult) -> str:
-    status = "APPROVED" if result.approved else "REJECTED"
+    status = result.verdict.upper().replace("_", " ")
     parts = [f"agent-pr-gate: {status} (mode={result.checks.get('mode', 'unknown')})"]
     if result.reasons:
         parts.append("reasons: " + ", ".join(result.reasons))
+    if result.review_reasons:
+        parts.append("needs review: " + ", ".join(result.review_reasons))
+    for item in result.checks.get("decisions", []):
+        parts.append(f"{item['topic']}: {item['outcome']}, {item['why']}")
+    for item in result.checks.get("changed_expectations", []):
+        parts.append(f"expected result changed: {item['path']}:{item['line']} {item['test']}, {_expectation_text(item)}")
     if "flaky_runs" in result.checks:
         parts.append(f"flaky_runs: {result.checks['flaky_runs']}")
     for change in result.checks.get("locked_file_changes", []):
@@ -201,6 +283,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Additional secret regex as NAME=REGEX (repeatable)",
     )
+    val.add_argument("--answer-to", default=None, help="Request JSON from next-step that this head answers; keep it where the PR author cannot write")
+    val.add_argument("--task-file", default=None, help="Text of the task. With it, a changed expected value needs a ruling instead of a note in the report")
+    val.add_argument("--ruling", default=None, help="Answer of the referee to referee-request, as JSON")
+    val.add_argument("--author-model", default=None, help="Model that wrote the PR; a ruling by the same model is refused")
+    val.add_argument(
+        "--sensitive-path",
+        action="append",
+        default=None,
+        help="Path glob where an expected value may not change without a person (repeatable, replaces the built-in word list)",
+    )
+    val.add_argument(
+        "--max-expected-change-lines",
+        type=int,
+        default=MAX_SOURCE_LINES,
+        help=f"Most changed source lines in a PR that changes an expected value (default: {MAX_SOURCE_LINES})",
+    )
     val.add_argument("--max-diff-lines", type=int, default=None, help="Override mode diff line budget")
     val.add_argument("--test-timeout", type=int, default=120, help="Per-command timeout in seconds (default: 120)")
     val.add_argument("--json-out", default=None, help="Write full JSON result to file")
@@ -222,11 +320,26 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--head", default="HEAD", help="Head git ref or commit SHA the report must match (default: HEAD)")
     ver.add_argument("--locked-hashes", default=None, help="Also require the report to have used this lock file")
 
+    nxt = subparsers.add_parser(
+        "next-step",
+        help="Turn a report into the next action: none, ask_agent, ask_referee, reject or ask_human.",
+    )
+    nxt.add_argument("--report", required=True, help="JSON report written by validate --json-out")
+    nxt.add_argument("--attempt", type=int, default=1, help="Which request this would be, counted by the caller (default: 1)")
+    nxt.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="Requests before the PR is rejected (default: 3)")
+    nxt.add_argument("--output", default=None, help="Write the JSON to a file instead of stdout")
+
+    ref = subparsers.add_parser("referee-request", help="Write the question for a second agent that has not seen the new code or test.")
+    ref.add_argument("--repo", default=".", help="Path to git repository (default: .)")
+    ref.add_argument("--report", required=True, help="JSON report written by validate --json-out")
+    ref.add_argument("--task-file", required=True, help="Text of the task, the same file as for validate")
+    ref.add_argument("--output", default=None, help="Write the JSON to a file instead of stdout")
+
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI entrypoint returning 0 (approved/ok), 1 (rejected), or 2 (usage/input error)."""
+    """CLI entrypoint returning 0 (approved/ok), 1 (rejected), 2 (usage/input error), or 3 (needs human review)."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -253,6 +366,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
         try:
+            answer_to = json.loads(Path(args.answer_to).read_text(encoding="utf-8")) if args.answer_to else None
+            if answer_to is not None and not isinstance(answer_to, dict):
+                raise ValueError("--answer-to must be a JSON object")
+            ruling = json.loads(Path(args.ruling).read_text(encoding="utf-8")) if args.ruling else None
+            if ruling is not None and (not isinstance(ruling, dict) or not args.task_file):
+                raise ValueError("--ruling must be a JSON object and needs --task-file")
             result = validate_pr(
                 repo_path=args.repo,
                 base_ref=args.base,
@@ -263,6 +382,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 flaky_runs=args.flaky_runs,
                 max_diff_lines=args.max_diff_lines,
                 locked_hashes_file=args.locked_hashes,
+                answer_to=answer_to,
+                task_file=args.task_file,
+                ruling=ruling,
+                author_model=args.author_model,
+                sensitive_path_globs=args.sensitive_path,
+                max_expected_change_lines=args.max_expected_change_lines,
                 allowed_source_paths=args.allowed_source_path or None,
                 extra_protected_paths=args.extra_protected_path,
                 extra_secret_patterns=extra_secrets,
@@ -299,7 +424,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             sys.stdout.write(_render_text_summary(result))
 
-        return 0 if result.approved else 1
+        return {"approved": 0, "rejected": 1, "needs_review": 3}[result.verdict]
+
+    if args.command == "referee-request":
+        try:
+            report = json.loads(Path(args.report).read_text(encoding="utf-8"))
+            receipt = report["checks"]["receipt"]
+            repo = Path(args.repo)
+            task = load_task_text(repo, args.task_file, receipt["base_sha"], receipt["head_sha"])
+            question = json.dumps(referee_request(repo, report, task), indent=2) + "\n"
+            if args.output:
+                Path(args.output).write_text(question, encoding="utf-8")
+            else:
+                sys.stdout.write(question)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Referee request error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.command == "next-step":
+        try:
+            report = json.loads(Path(args.report).read_text(encoding="utf-8"))
+            if not isinstance(report, dict):
+                raise ValueError("report must be a JSON object")
+            step = json.dumps(next_step(report, args.attempt, args.max_attempts), indent=2) + "\n"
+            if args.output:
+                Path(args.output).write_text(step, encoding="utf-8")
+            else:
+                sys.stdout.write(step)
+        except (OSError, ValueError) as exc:
+            print(f"Next step error: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.command == "verify-report":
         try:

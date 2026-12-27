@@ -8,7 +8,7 @@ from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .assertions import _functions, find_changed_expectations, find_renamed_tests, find_weakened_assertions, parse_quietly
-from .strength import edited_tests
+from .strength import edited_tests, is_shared_file
 
 ERROR_CHECKS = {"raises", "warns", "deprecated_call", "fail"}
 HELPER_PREFIXES = ("check", "expect", "verify")
@@ -40,6 +40,11 @@ def _skips(source: bytes) -> Counter:
     return Counter(_name(n) for n in ast.walk(parse_quietly(source)) if isinstance(n, (ast.Name, ast.Attribute)) and _name(n) in SKIPS)
 
 
+def changes_code(old: bytes, new: bytes) -> bool:
+    """Tell whether an edit changes more than comments and layout."""
+    return ast.dump(parse_quietly(old)) != ast.dump(parse_quietly(new))
+
+
 def edit_problem(files: Sequence[Mapping[str, Any]]) -> Optional[str]:
     """Return why these edits cannot count as harmless, or None. Each file has `path`, `old` and `new` bytes."""
     for item in files:
@@ -48,7 +53,7 @@ def edit_problem(files: Sequence[Mapping[str, Any]]) -> Optional[str]:
             return f"the gate can only compare Python test files that already existed, not {path}"
         try:
             old_tree, new_tree = parse_quietly(old), parse_quietly(new)
-            if ast.dump(old_tree) == ast.dump(new_tree):
+            if not changes_code(old, new):
                 continue  # comments or layout
             before, after = _functions(old), _functions(new)
             if _skips(new) - _skips(old):
@@ -62,24 +67,28 @@ def edit_problem(files: Sequence[Mapping[str, Any]]) -> Optional[str]:
             gone = any(function is None or _texts(was) - _texts(function) for was, function in pairs)
             if gone or _texts(old_tree) - _texts(new_tree) or find_weakened_assertions(old, new) or find_changed_expectations(old, new):
                 return f"a check changed or is gone in {path}"
-            if not edited_tests(old, new):
+            if not edited_tests(old, new) and not is_shared_file(path):  # those are measured through the tests that use them
                 return f"no test of its own shows what the edit in {path} does"
         except (SyntaxError, ValueError, RecursionError):
             return f"{path} cannot be read as Python"
     return None
 
 
-def mark_checks(old: bytes, new: bytes, use_old: bool, marker: str, prefix: str) -> Optional[Tuple[bytes, Dict[str, str]]]:
+def mark_checks(
+    old: bytes, new: bytes, use_old: bool, marker: str, prefix: str, only: Optional[str] = None
+) -> Optional[Tuple[bytes, Dict[str, str]]]:
     """Make the edited tests write to the file `marker` before each check and at their end.
 
     Returns the marked old or new file and {label: what it stands for}, or None if a line cannot be marked. A check has the
-    same label in both versions.
+    same label in both versions. `only` limits this to one test that has the same name in both.
     """
     renamed = dict(find_renamed_tests(old, new))
     source = old if use_old else new
     functions = _functions(source)
     names = {name: name if use_old else renamed.get(name, name) for name in edited_tests(old, new)}
-    if not use_old:
+    if only is not None:
+        names = {only: only}
+    elif not use_old:
         known = {*_functions(old), *renamed.values()}
         names.update({name: name for name in functions if name not in known and name.rsplit(".", 1)[-1].startswith("test")})
     lines = source.decode("utf-8").splitlines(keepends=True)

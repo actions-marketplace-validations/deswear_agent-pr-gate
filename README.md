@@ -14,6 +14,8 @@ When coding agents open pull requests, standard CI only tells you whether existi
 | **Scope & Diff Budget** | Source edits in `test_only` mode, edits outside `allowed_source_paths`, harness config edits, or oversized diffs | `source_code_touched_in_test_only`, `source_outside_allowlist`, `harness_config_modified`, `diff_too_large` |
 | **Anti-Gaming Test Diff Analysis** | Deleted tests, relaxed assertions, `@skip`/`xfail`/`test.only`, tautological assertions (`assert True`, `assertEqual(1, 1)`), missing companion tests | `test_deleted`, `assert_relaxed`, `tautological_test`, `missing_companion_test` |
 | **Edited Tests vs. Old Tests** | An edited Python test that catches fewer deliberate bugs than its old version, for example after its input got easier. A warning unless you [turn it on](#edited-tests) | `test_catches_less` |
+| **Checks Changed With Code** | In languages other than Python: a check that was changed or removed in a PR that also changes code. A warning unless you pass `--block-changed-assertions` | `assertion_changed_with_code` |
+| **Data Age** | A result computed from old data. Only runs when you pass `--data-stamps` | `stale_data` |
 | **Locked Harness SHA-256** | Tampering with pre-committed test suites or runner configs against a locked hash manifest | `locked_harness_tampered`, `locked_hashes_not_on_base` |
 | **Multi-Run Flake & Base-vs-PR Diff** | Intermittent or deterministic failures across `flaky_runs` (default 3x), plus same-environment comparison against `base_ref` | `flaky_or_failing_test` (with `preexisting_base_flake_or_failure` vs `pr_introduced_regression_or_flake`) |
 | **Base Test Count Regression** | Runtime test-count drops (`load_tests` filtering, dynamic test skips) vs `base_ref` | `test_count_regressed`, `skipped_test_increased` |
@@ -109,7 +111,7 @@ agent-pr-gate next-step --report report.json --attempt 2 --output request.json
 
 The gate does not tell the agent which bugs an [edited test](#edited-tests) missed, only in which functions.
 
-**Missing test.** The new test has to fail without the change and pass with it, run the lines the request lists, and touch nothing but tests. A refactoring that changes no behaviour cannot pass this, so it ends in `reject`.
+**Missing test.** The new test has to fail without the change and pass with it, run the lines the request lists, and touch nothing but tests. If no such test can exist, see [No honest test](#no-honest-test).
 
 **Easier test.** The gate puts the old check back into the new test file and runs it on the new code. If it passes, the agent has to restore it. If it fails, the agent has to fix the code or write a check that is as strict as the old one: "must be 8" instead of "must be 7" is possible, "7 or 8" is not.
 
@@ -130,7 +132,24 @@ The question holds the task and the old test, not the new code, the new test or 
 
 Without `--task-file` a new expected result is only listed in the report.
 
-**After the merge.** The report of such a PR carries `automatic_change` with its files. Your merging script keeps a log, so that the change stays easy to revert:
+<a id="no-honest-test"></a>
+**No honest test.** Some changes have no test that is more than a copy of the change, such as a printed text or a refactoring. The agent then gives its reason instead of a test, and a second model decides:
+
+```bash
+agent-pr-gate no-test-request --report report.json --task-file task.md --reason-file reason.txt --output question.json
+# give question.json to a different model; save its answer as no-test.json
+agent-pr-gate validate ... --task-file task.md --no-test-ruling no-test.json --author-model model-a
+```
+
+| Answer of the second model | What happens |
+| --- | --- |
+| No honest test exists | The missing test is accepted, if nothing else is open and the change is small, not in a sensitive path, and reverts cleanly (the limits above). |
+| A test is possible | `next-step` sends its suggestion to the agent. This counts as an attempt. |
+| Not sure, the same model, or over a limit | `ask_human`. |
+
+This needs the second model to be right. It sees the code and the reason, both written by the author, so a persuasive reason can mislead it. The limits keep the damage small, they do not make the change correct.
+
+**After the merge.** The report of a PR that changed an expected result or went in without a test carries `automatic_change` with its files. Your merging script keeps a log, so that the change stays easy to revert:
 
 ```bash
 agent-pr-gate auto-log init --log auto-log.json                                          # once
@@ -155,10 +174,33 @@ What this does not catch:
 
 The gate calls no model. Your script starts the agents, counts the attempts, and keeps the task, the request, the ruling and the report where the agent cannot write to them.
 
+### 5. Count false alarms
+
+Record each PR the gate did not approve, and let a person say whether that was right:
+
+```bash
+agent-pr-gate false-alarms record --log alarms.jsonl --item repo#12 --report report.json
+agent-pr-gate false-alarms wrong --log alarms.jsonl --item repo#12    # or: right
+agent-pr-gate false-alarms summary --log alarms.jsonl
+```
+
+`summary` counts rejections, judged rejections and false alarms, in total and for each reason. The rate only covers the PRs somebody judged. Keep the log where agents cannot write.
+
+### 6. Refuse old data
+
+If the change depends on data that ages, such as prices or a crawl, pass the time of each source:
+
+```bash
+echo '{"prices": "2026-01-02T11:30:00Z"}' > stamps.json
+agent-pr-gate validate ... --data-stamps stamps.json --max-data-age 3600
+```
+
+Old, future and unreadable times and an empty file reject the PR. The gate cannot check that the times are true.
+
 ## Python API
 
 ```python
-from agent_pr_gate import snapshot_harness_hashes, validate_pr
+from agent_pr_gate import failure_category, snapshot_harness_hashes, validate_pr
 
 locked = snapshot_harness_hashes(".", extra_paths=["tests/test_acceptance.py"])
 
@@ -174,8 +216,12 @@ result = validate_pr(
 )
 
 if not result.approved:
-    print("Rejected:", result.reasons)
+    print("Rejected:", result.reasons, failure_category(result))
 ```
+
+If your script merges without a person, pass `**UNATTENDED_OPTIONS`. It turns the warnings that somebody would have to read into rejections, and new checks of that kind come with the next version.
+
+`failure_category` puts a result into one group a script can act on: `passed`, `security_or_scope`, `base_already_red`, `flaky_intermittent`, `deterministic_fail`, `build_or_smoke_failed`, `weak_tests` or `other`. The report names the gate version in `checks.receipt.gate_version`.
 
 ## GitHub Action
 
@@ -199,7 +245,7 @@ jobs:
           python-version: "3.12"
 
       - name: Run agent-pr-gate
-        uses: deswear/agent-pr-gate@v0.3.0
+        uses: deswear/agent-pr-gate@v0.4.0
         with:
           base-ref: ${{ github.event.pull_request.base.sha }}
           head-ref: ${{ github.event.pull_request.head.sha }}
@@ -253,17 +299,33 @@ Normal use is not rejected: a client that reads one key and calls its API, `dock
 
 ### Test-only PRs without a new check
 
-A `test_only` PR that adds lines but no assertion is rejected as `tautological_test`, unless it only edits existing Python tests and leaves their protection alone. The gate accepts such an edit when all of this holds:
+A `test_only` PR that adds lines but no assertion is rejected as `tautological_test`, unless it only edits existing Python test files and leaves their protection alone. The gate accepts such an edit when all of this holds:
 
 - Every old check is still there, including expected errors and calls to check helpers. No skip was added, and a new test has a check of its own.
 - Your test command runs every edited test to its end, and every check that ran before still runs.
 - The old version catches at least one planted bug, and none of the bugs it catches gets past the suite after the edit (see [Edited tests](#edited-tests)). This is a sample, not a proof.
 
-An edit that only changes comments or layout is accepted too. `checks.edited_tests_only` says why an edit was or was not accepted. Edits to `conftest.py`, helper files and tests in other languages are still rejected.
+An edit that only changes comments or layout is accepted too. `checks.edited_tests_only` says why an edit was or was not accepted. Tests in other languages are still rejected.
+
+`conftest.py` and helper files have no tests of their own, so the gate compares them through the tests that use them. See [Shared test files](#shared-test-files). An edit that no test uses, or that the planted bugs cannot measure, is still rejected.
 
 ### Renamed tests
 
-A Python test that only got a new name is not a deleted test. The gate accepts it when the class, decorators, arguments and body are the same (a docstring may change) and your test command still runs it under the new name (or ran neither before nor after). A test that was renamed and edited in the same PR counts as deleted, and so does a new name that the test command skips, for example because of `-k`. The report lists them in `checks.renamed_tests`. In other languages a renamed test still counts as deleted.
+A Python test that only got a new name is not a deleted test. The gate accepts it when the class, decorators, arguments and body are the same (a docstring may change) and your test command still runs it under the new name (or ran neither before nor after). A new name that the test command skips, for example because of `-k`, counts as deleted. The report lists them in `checks.renamed_tests`. In other languages a renamed test still counts as deleted.
+
+**New name and new code.** If a test is gone and a similar new test in the same class checks the same expression, the gate does not call it deleted at once. The new test sits a second exam:
+
+- Every old check is still there, at least as strict, and so is every value the old test used. No skip was added, and helpers in the file check as much as before.
+- Your test command runs the new test to its end, and every check in it runs.
+- The old version catches at least one planted bug on the new code, and none of those gets past the suite now (see [Edited tests](#edited-tests)). This is a sample, not a proof.
+
+| `checks.rewritten_tests` | What happens |
+| --- | --- |
+| `passed` | It counts as the same test. |
+| `failed` | Rejected as `renamed_test_weaker`. `next-step` sends it back to the agent with the reason, and rejects the PR after 3 requests. |
+| `not_measured` | No similar proof was possible, for example because the old test fails on the new code. It counts as deleted, as before. |
+
+Another expected value needs `--task-file` and goes to the [referee](#4-send-test-problems-back-to-the-agent). At most 5 tests per PR are measured.
 
 ### Edited tests
 
@@ -279,7 +341,15 @@ What this does not stop:
 - The tests of the PR run on the same machine as the gate. A hostile test could read the changed source while it runs and send it out. Run the gate without network access and on another machine than the agent if that matters to you.
 - On `pull_request`, GitHub takes the workflow file from the PR. The gate rejects changes to workflows, but a PR could remove the gate itself. Protect `.github/` with a required code owner review, or run the gate outside the repository.
 - It is a sample. In a trial on 18 real tests stripped of their assertions it noticed one: in most of the others the test still crashed on the bug, or another test caught it. Removed or weaker assertions are found by comparing the text of the checks. This comparison is for what that text does not show, such as an easier input.
-- Only Python tests started with `python -m ...` are compared, and only against functions the test reaches directly. Changes in `conftest.py` or shared test helpers are not compared. The report says when a file could not be compared.
+- Only Python tests started with `python -m ...` are compared, and only against functions the test reaches directly. The report says when a file could not be compared.
+
+#### Shared test files
+
+A change in `conftest.py` or a helper module can make many tests easier at once. The gate finds the test files that use the shared file, by import (also through another helper) or because they lie below the `conftest.py`. It runs them with the old and the new version of the shared file against the same planted bugs. The outcome is handled like that of an edited test. `used_by` in the report lists the test files.
+
+- Only the first 20 test files, sorted by path, are run. A bug counts as lost only when the whole suite misses it.
+- A test file that fails with the old shared file on the new code is left out and listed as `left_out`. If all of them fail, nothing is compared, and the report says so.
+- Files are matched by module name, so a file that imports another module of the same name is run too. Fixtures loaded through `pytest_plugins` strings or other plugins are not found.
 
 ## License
 

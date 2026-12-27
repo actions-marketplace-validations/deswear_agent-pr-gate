@@ -88,7 +88,23 @@ Each report records the exact base SHA, head SHA and a digest of the locked hash
 agent-pr-gate verify-report --report agent-pr-gate-report.json --base main --head HEAD
 ```
 
-It uses the same exit codes. Add `--locked-hashes` to also require the same lock. The report is not signed, so take it from a place the PR author cannot write to, such as a CI artifact.
+It uses the same exit codes. Add `--locked-hashes` to also require the same lock. Without a signature it cannot tell whether somebody edited the file.
+
+**Sign the report** if it is stored or passed on before somebody acts on it:
+
+```bash
+openssl rand -hex 32 > /secure/gate.key      # once, outside the repository
+agent-pr-gate sign-report --report report.json --key-file /secure/gate.key          # after validate, writes report.json.sig
+agent-pr-gate verify-report --report report.json --key-file /secure/gate.key --base main --head HEAD
+```
+
+A changed report, another key or a missing signature is rejected. What this does not cover:
+
+- `validate` runs the code of the PR. If that code can read the key, it can sign anything. Keep the key away from the machine or user that runs `validate`, and call `sign-report` in a separate step that has it.
+- The signature covers the file from the moment it is signed. It does not prove that the report was right before that.
+- Whoever can verify can also sign, because both use the same key.
+
+On GitHub Actions, [artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) can sign the report without a key of your own, and anybody can check it with `gh attestation verify`. Put `actions/attest` in a second job that does not run PR code: a job with `id-token: write` that runs the tests would let the PR sign its own report. Private repositories need GitHub Enterprise Cloud for this.
 
 ### 4. Send test problems back to the agent
 
@@ -269,7 +285,7 @@ In `scoped_bugfix` mode the gate looks for the cause before it decides. The repo
 
 | Finding | Accepted | Needs review | Rejected |
 | --- | --- | --- | --- |
-| No new test assertion | Existing tests run every changed Python line and catch every deliberate break the gate made in them, with at least one break caught in each changed file | Only part of that holds, or the change cannot be measured (other languages, mutation turned off) | Existing tests run too few of the changed lines, or notice none of the breaks |
+| No new test assertion | Existing tests run every changed line and catch every deliberate break the gate made in them, with at least one break caught in each changed file | Only part of that holds, or the change cannot be measured (languages other than Python and JavaScript, mutation turned off) | Existing tests run too few of the changed lines, or notice none of the breaks |
 | Diff over 250 lines | At most 250 lines are outside tests, docs and comments | At most 250 lines are new or edited code, and the rest is moved, generated or data | More than 250 lines are new or edited code |
 
 - An accepted change without a new test means the existing tests check those lines. It does not prove that the PR fixed a bug. `--verify-base-revert` rejects such a PR.
@@ -296,6 +312,40 @@ Normal use is not rejected: a client that reads one key and calls its API, `dock
 - Put release and deploy secrets in an environment with required reviewers.
 - Set the default `GITHUB_TOKEN` to read-only, and require approval for workflows of outside contributors.
 - Turn on push protection for secrets, and a required code owner review for `.github/`.
+
+### JavaScript and TypeScript
+
+- Test files are found by name: `*.test.*` and `*.spec.*` with `js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts` or `cts`, and everything in `test`, `tests` and `__tests__`.
+- The gate measures which changed lines the tests run, with the coverage Node.js writes itself. So a change without a new test can be settled without a person, like in Python: accepted when the existing tests run the lines and catch the planted bugs, or sent back for a test.
+- Too few lines run with a new test in the PR is only a warning. In Python it is a rejection.
+
+This works when `--test-cmd` starts Node.js, npm or a runner such as mocha, ava or tape, and Node.js runs the files as they are. jest with babel, vitest and compiled TypeScript run changed code, so the gate does not measure them and a person decides, as before. On three open source projects, 3,885 of 3,889 lines got the same answer as from the coverage tool c8.
+
+Renamed tests, comparing single checks and planted bugs for edited tests are still Python only.
+
+### Labels on test code
+
+The gate runs the tests of the PR, so it is worth knowing what new test code can do. When a Python test file does one of these for the first time, `checks.test_labels` and the summary say so:
+
+| Label | Examples | Effect |
+| --- | --- | --- |
+| `network` | `socket`, `requests`, `urllib.request` | only shown |
+| `process` | `subprocess`, `os.system` | only shown |
+| `environment` | `os.environ`, `os.getenv` | only shown |
+| `gate` | names this tool, `sys.settrace`, `sys.gettrace` | `needs_review` with `test_touches_gate` |
+
+Good tests use the first three too. In four open source projects, 97 of 990 commits that touch tests get one of them, and none gets `gate`. The label reads code, so hidden code gets past it.
+
+### What the tests do while they run
+
+The gate reads the text of a PR, and code can hide what it does. So in the run that measures changed lines, the gate also watches the test process:
+
+- A file of the PR opens a credential file of the user, such as `~/.netrc`, `~/.aws/credentials` or `~/.ssh/id_*`, or `/proc/*/environ`: rejected as `secret_access`. The attempt counts, even if the file does not exist. A library that looks up a login does not count, and neither does a file of that name in a test folder.
+- A file of the PR connects to another machine: shown in `checks.connections`, nothing else.
+
+There is no decoy file. The gate sees the attempt before the file is opened, so a decoy would add nothing except a file in your home folder.
+
+This notices, it does not stop anything, and it only covers Python tests started with `python -m ...` in a PR that changes Python code. Other programs that a test starts are not watched, and code that looks for the watcher can get around it. To be safe, run the gate where there are no credentials.
 
 ### Test-only PRs without a new check
 

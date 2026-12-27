@@ -54,6 +54,7 @@ from .mutation import run_mutation_check
 from .no_test import CONFIRMED, NEEDS_PERSON, NOT_APPLIED, TEST_POSSIBLE, judge_no_test, limit_problem
 from .patterns import (
     ASSERT_LINE_PATTERNS,
+    JS_SUFFIXES,
     SECRET_CONTENT_PATTERNS,
     SECRET_ENV_SUBSTRINGS,
     SKIP_OR_XFAIL_PATTERNS,
@@ -65,6 +66,7 @@ from .patterns import (
     matches_any_glob,
     normalize_rel_path,
 )
+from .js_coverage import combine, run_js_changed_line_coverage
 from .receipt import load_trusted_locked_hashes, locked_hashes_digest, resolve_commit
 from .retry import TEST_GAP_REASONS, check_answer
 from .rewritten import (
@@ -77,6 +79,7 @@ from .rewritten import (
     with_new_names,
 )
 from .secret_access import CI_FILES, new_secret_names, scan_commits
+from .test_labels import new_labels
 from .strength import MAX_MUTANTS, compare_edited_tests, edited_tests, is_shared_file, missed_bugs, split_results
 from .version import __version__
 
@@ -485,6 +488,16 @@ def validate_pr(
         checks["protected_paths_touched"] = sorted(set(protected_touched))
 
     review_reasons: List[str] = []
+    labels = [
+        label
+        for status, path_a, path_b in changed
+        if not status.startswith("D") and is_test_path(path_b or path_a)
+        for label in new_labels(path_b or path_a, read_blob(repo, base_sha, path_a), read_blob(repo, head_sha, path_b or path_a))
+    ]
+    if labels:
+        checks["test_labels"] = labels
+        if any(item["label"] == "gate" for item in labels):
+            review_reasons.append("test_touches_gate")
 
     def decide(decision: Dict[str, Any], reason: str) -> None:
         checks.setdefault("decisions", []).append(decision)
@@ -1086,7 +1099,18 @@ def validate_pr(
                         changed_py_lines,
                         timeout_s=test_timeout_s,
                     )
+                    watched = cov.pop("watched", [])
                     checks["changed_line_coverage"] = cov
+                    touched = {path for change in changed for path in change[1:] if path}
+                    opened = [item for item in watched if item[0] == "opens" and item[2] in touched]
+                    if opened:
+                        reasons.append("secret_access")
+                        checks["secret_access"] = [
+                            {"path": by, "why": f"opened the credential file {what} while the tests ran", "commit": head_sha} for _, what, by in opened
+                        ]
+                    connections = [{"path": by, "to": what} for kind, what, by in watched if kind == "connects" and by in touched]
+                    if connections:
+                        checks["connections"] = connections
                     if cov["status"] == "timed_out":
                         review_reasons.append("coverage_not_measured")
                     if (
@@ -1095,6 +1119,16 @@ def validate_pr(
                         and cov.get("coverage_ratio", 0.0) < min_changed_line_coverage
                     ):
                         reasons.append("changed_line_coverage_low")
+
+            strict_coverage = checks.get("changed_line_coverage") or {}  # Python only
+            changed_js_lines = {path: lines for path, lines in changed_src_lines.items() if Path(path).suffix.lower() in JS_SUFFIXES}
+            if min_changed_line_coverage > 0 and changed_js_lines:
+                js_coverage = run_js_changed_line_coverage(checkout_dir, test_cmd, scrubbed_env, changed_js_lines, timeout_s=test_timeout_s)
+                checks["changed_line_coverage"] = combine(strict_coverage, js_coverage)
+                # A new way to measure must not reject PRs that passed so far. It only helps to decide when a test is missing.
+                if js_coverage["measured"] and js_coverage["coverage_ratio"] < min_changed_line_coverage:
+                    text = ", ".join(f"{path}: {', '.join(map(str, lines))}" for path, lines in js_coverage["uncovered_by_file"].items())
+                    checks.setdefault("warnings", []).append(f"the tests do not run these changed lines: {text}")
 
             if verify_base_revert and changed_source_files:
                 revert_dir = tmp_parent / "base_revert"
@@ -1150,8 +1184,8 @@ def validate_pr(
                 elif mut["mutants_tested"] == 0 or mut["mutants_killed"] == 0:
                     reasons.append("mutation_not_killed")
                 elif (
-                    checks.get("changed_line_coverage", {}).get("measured")
-                    and checks["changed_line_coverage"].get("total_lines", 0) > 0
+                    strict_coverage.get("measured")
+                    and strict_coverage.get("total_lines", 0) > 0
                     and mut.get("changed_line_mutants_tested", 0) > 0
                     and mut.get("changed_line_mutants_killed", 0) == 0
                 ):
